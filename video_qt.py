@@ -2685,6 +2685,7 @@ class MainWindow(QMainWindow):
         # 它吃的是**一份文档**, 不是视频 → 不依赖扫描结果。
         self.poster_btn = QPushButton('下载海报')
         self.poster_btn.clicked.connect(self._on_poster_btn_click)
+        self.poster_btn.hide()  # 用户要求隐藏该入口（代码暂留）
         row2.addWidget(self.poster_btn)
         # 行尾留 272px —— Tk 版是硬编码 padx=(0, 272) (产品文档 §6 #31,
         # 视觉对齐的历史值), 这里照搬。挪按钮时**不动它**: 它是**行尾的
