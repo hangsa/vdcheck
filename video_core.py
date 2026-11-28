@@ -473,7 +473,133 @@ def run_ffprobe_many(
 EXTRACT_THUMB_W = 640
 
 
-def extract_frame(input_path: str, seconds: float, output_path: str) -> bool:
+# ---- GPU 硬件解码 (2026-11-28) ----
+#
+# 为什么只有**抽帧**这条路上 GPU:
+#   ffprobe (文件检测) 只解析**容器元数据** (码率/编码/分辨率/声道),
+#   **不解码任何一帧画面** → GPU 解码器无从介入, 加 -hwaccel 是自欺欺人。
+#   ffmpeg 抽帧则**必须解到目标帧** → 这里 GPU 有真实收益 (尤其长 GOP / 4K)。
+#
+# 主后端选 **d3d11va** 而不是 cuda:
+#   · 两者走的是**同一块**硬件 (NVIDIA 卡的 NVDEC 引擎) —— 只是入口不同
+#     (D3D11 vs CUDA), 吞吐由硬件规格决定, 不因入口而变
+#   · 本应用只抽**单帧**, 且 PNG 编码**必须在 CPU 侧**做 → 帧拷回系统内存
+#     这一步两边都躲不掉 → 效率差距 < 10% (大概率测不出来)
+#   · d3d11va: NVIDIA / AMD / Intel **全都能用**; 不需要额外 DLL
+#     (d3d11.dll 系统自带); 滤镜链一套模板走通所有后端
+#   · cuda: 只支持 N 卡; 还要额外的 CUDA 运行库 DLL (cudart64_*.dll
+#     不在 BtbN 静态包里 → exe 变大); 滤镜要用 scale_cuda (只吃 cuda 帧),
+#     与其他后端的模板**不能混用**
+#
+# ⚠️ **hwaccel 与滤镜必须成对切换** —— scale_cuda 只吃 cuda 帧,
+#    scale 只吃软件帧。混搭会报 "Impossible to convert between the formats"。
+
+@dataclass(frozen=True)
+class HwBackend:
+    """一个 GPU 硬件解码后端。
+
+    `hwaccel` / `output_format` 是 ffmpeg 的**输入**选项;
+    `vf` 是**滤镜链** —— 必须与 hwaccel 配套 (见上面的注释)。
+    """
+    name: str                  # 界面/日志里显示的名字 (如 'd3d11va')
+    hwaccel: str               # -hwaccel 的值
+    output_format: str | None  # -hwaccel_output_format 的值 (None = 不指定)
+    vf: str                    # -vf 滤镜链 (已含缩放)
+
+    def input_args(self) -> list[str]:
+        """这个后端的**输入**选项 (放在 -i 之前)。"""
+        args = ['-hwaccel', self.hwaccel]
+        if self.output_format:
+            args += ['-hwaccel_output_format', self.output_format]
+        return args
+
+
+# CPU 滤镜链: 普通的软件缩放。
+CPU_VF = f'scale={EXTRACT_THUMB_W}:-1'
+
+# 候选后端 (按优先级)。探测时**按这个顺序**取第一个能用的。
+#
+# ⚠️ `output_format` **不能省** —— 实测 (2026-11-28):
+#    `ffmpeg -hwaccel videotoolbox -i x.mp4 ...` (不写 output_format)
+#    **不报错, 但静默退回软解** —— 看着"成功"其实没走 GPU。
+#    显式写 `-hwaccel_output_format` 才是真的走硬件。
+#
+# ⚠️ `vf` 里的 `hwdownload,format=nv12` 是**必须的**:
+#    少了 `format=nv12` 会报 "Invalid output format nv12 for hwframe download"
+#    (实测: 444p 文件上直接失败, 无输出)。
+HW_BACKENDS: tuple[HwBackend, ...] = (
+    # Windows 通用 (NVIDIA/AMD/Intel 都能用) —— 主路径
+    HwBackend('d3d11va', 'd3d11va', 'd3d11',
+              f'hwdownload,format=nv12,scale={EXTRACT_THUMB_W}:-1'),
+    # NVIDIA 专用
+    HwBackend('cuda', 'cuda', 'cuda',
+              f'scale_cuda={EXTRACT_THUMB_W}:-1,hwdownload,format=nv12'),
+    # Intel 核显
+    HwBackend('qsv', 'qsv', 'qsv',
+              f'hwdownload,format=nv12,scale={EXTRACT_THUMB_W}:-1'),
+)
+
+
+def _probe_ffmpeg_support(flag: str) -> str:
+    """跑 `ffmpeg -hide_banner <flag>` 拿输出 (失败返回空串)。
+
+    探测**失败要静默** —— 返回空串 = 「不支持」→ 走 CPU 路径。
+    """
+    try:
+        result = subprocess.run(
+            [get_ffmpeg_path(), '-hide_banner', flag],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            timeout=15,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return ''
+    if result.returncode != 0:
+        return ''
+    return result.stdout.decode('utf-8', errors='replace')
+
+
+@lru_cache(maxsize=1)
+def detect_hw_backends() -> tuple[HwBackend, ...]:
+    """探测这台机器上**能用**的 GPU 硬件解码后端。
+
+    返回空元组 = 只能用 CPU。
+
+    **只在 win32 上探测** —— 其他平台的 GPU 后端不在本项目的目标范围里
+    (打包目标是 Windows), 探测了也没用。
+
+    探测两个东西:
+    1. `ffmpeg -hwaccels` —— 这个 ffmpeg **编译进了**哪些硬件加速接口
+    2. `ffmpeg -hwdecoders` —— 有哪些硬件解码器
+       ⚠️ 实测 (2026-11-28): macOS 的 homebrew ffmpeg 的 `-hwaccels` 列出
+       `videotoolbox`, 但 `-hwdecoders` 是**空的** → 说明硬解 wrapper
+       没编进来 → 这时**不能**报「支持」, 否则每个文件都要白失败一次。
+
+    结果**缓存** (@lru_cache) —— 探测是 subprocess 调用, 不能每个文件跑一次。
+    """
+    if sys.platform != 'win32':
+        return ()
+    hwaccels = _probe_ffmpeg_support('-hwaccels')
+    if not hwaccels:
+        return ()
+    hwdecoders = _probe_ffmpeg_support('-hwdecoders')
+    if not hwdecoders:
+        # 这个 ffmpeg 没有硬件解码器 (或没编进来) → 纯 CPU
+        return ()
+    out: list[HwBackend] = []
+    for backend in HW_BACKENDS:
+        if backend.hwaccel in hwaccels:
+            out.append(backend)
+    return tuple(out)
+
+
+def extract_frame(
+    input_path: str,
+    seconds: float,
+    output_path: str,
+    backend: HwBackend | None = None,
+) -> bool:
     """用 ffmpeg 在 seconds 处抽 1 帧, 缩放到 EXTRACT_THUMB_W px 宽, PNG 写入 output_path.
 
     磁盘上保留的就是大图, 进度弹窗 cell 显示用 PhotoImage.subsample(2) 缩到一半;
@@ -482,6 +608,33 @@ def extract_frame(input_path: str, seconds: float, output_path: str) -> bool:
     不能读 JPEG, 用 PNG 才能让弹窗直接显示。
     640x360 PNG 单帧 100-300 KB, 500 帧约 50-150 MB, 可接受。
     ffmpeg 不可用 / 文件损坏 / 超时均返回 False。
+
+    `backend` (2026-11-28, GPU 硬件解码):
+    · None (默认) → **纯 CPU** (向后兼容: 既有调用方式一个字都不用改)
+    · 给一个 HwBackend → 先试 GPU, **失败自动回退 CPU 再试一次**
+
+    ⚠️ **回退是必须的, 不是可选的** —— 实测 (2026-11-28): 有些文件
+    (比如 444p 的) 硬件解码器**不支持**, GPU 路径会**直接失败、无输出**
+    (不是变慢)。所以每个文件都得能落到 CPU 上。
+    """
+    if backend is not None:
+        if _run_extract(input_path, seconds, output_path, backend):
+            return True
+        # GPU 失败 → 回退 CPU (文件可能不支持这种硬解)
+        return _run_extract(input_path, seconds, output_path, None)
+    return _run_extract(input_path, seconds, output_path, None)
+
+
+def _run_extract(
+    input_path: str,
+    seconds: float,
+    output_path: str,
+    backend: HwBackend | None,
+) -> bool:
+    """真正跑一次 ffmpeg 抽帧。`backend=None` → 纯 CPU 路径。
+
+    **单独拆出来**是为了让 `extract_frame` 的「GPU 失败 → CPU 回退」
+    逻辑一眼能看懂 (两次调用的是同一个函数, 只是参数不同)。
     """
     try:
         ffmpeg = get_ffmpeg_path()
@@ -497,18 +650,19 @@ def extract_frame(input_path: str, seconds: float, output_path: str) -> bool:
             startupinfo.wShowWindow = 0
             kwargs['startupinfo'] = startupinfo
             kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
-        result = subprocess.run(
-            [
-                ffmpeg, '-y',
-                '-ss', f'{seconds:.6f}',
-                '-i', input_path,
-                '-frames:v', '1',
-                '-vf', f'scale={EXTRACT_THUMB_W}:-1',
-                '-c:v', 'png',
-                output_path,
-            ],
-            **kwargs,
-        )
+
+        cmd = [ffmpeg, '-y']
+        if backend is not None:
+            cmd += backend.input_args()
+        cmd += [
+            '-ss', f'{seconds:.6f}',
+            '-i', input_path,
+            '-frames:v', '1',
+            '-vf', backend.vf if backend is not None else CPU_VF,
+            '-c:v', 'png',
+            output_path,
+        ]
+        result = subprocess.run(cmd, **kwargs)
         return result.returncode == 0 and os.path.exists(output_path)
     except (subprocess.TimeoutExpired, OSError):
         # **不要**在这里加 AttributeError: 这一支当初只可能来自未加平台
@@ -517,6 +671,7 @@ def extract_frame(input_path: str, seconds: float, output_path: str) -> bool:
         # 打错), 把真 bug 静默变成「抽帧失败」→ 进度弹窗那一格空着, 用户
         # 只看到「没抽到帧」, 没有任何诊断信息。宁可让它响着崩。
         return False
+
 
 
 def parse_video_info(

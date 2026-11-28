@@ -714,8 +714,12 @@ def _run() -> int:
           os.path.exists(os.path.join(out_dir, expected_name)),
           f"got={sorted(os.listdir(out_dir)) if os.path.isdir(out_dir) else None}")
     _n = len(dlg3._tp_entries)      # 默认时间点数 (现在 3 个)
-    check(f"状态行: 抽帧完成: {_n}/{_n} ({_n} 成功, 0 失败)",
-          dlg3.status_label.text() == f'抽帧完成: {_n}/{_n} ({_n} 成功, 0 失败)',
+    # 2026-11-28 (GPU 加速): 状态行末尾多了个 `[CPU]` / `[GPU]` 标记 ——
+    # 让用户一眼看出这一轮到底有没有用上显卡。
+    # 本机 (macOS) 探测不到硬件解码器 → 走 CPU → 标记是 `[CPU]`。
+    check(f"状态行: 抽帧完成: {_n}/{_n} ({_n} 成功, 0 失败) [CPU]",
+          dlg3.status_label.text()
+          == f'抽帧完成: {_n}/{_n} ({_n} 成功, 0 失败) [CPU]',
           f"got={dlg3.status_label.text()!r}")
     check("抽帧完按钮回到「开始截图」",
           dlg3.action_btn.text() == '开始截图',
@@ -766,9 +770,10 @@ def _run() -> int:
     check("_failed_count == 1", dlg_fail._failed_count == 1,
           f"got={dlg_fail._failed_count}")
     _nf = len(dlg_fail._tp_entries)
-    check(f"状态行: 抽帧完成: {_nf}/{_nf} ({_nf - 1} 成功, 1 失败)",
+    # 2026-11-28 (GPU 加速): 末尾多了 `[CPU]` 标记 (见上面那条的说明)
+    check(f"状态行: 抽帧完成: {_nf}/{_nf} ({_nf - 1} 成功, 1 失败) [CPU]",
           dlg_fail.status_label.text()
-          == f'抽帧完成: {_nf}/{_nf} ({_nf - 1} 成功, 1 失败)',
+          == f'抽帧完成: {_nf}/{_nf} ({_nf - 1} 成功, 1 失败) [CPU]',
           f"got={dlg_fail.status_label.text()!r}")
     check("失败的 cell 状态是 failed",
           dlg_fail.model.cell_state(0, 3) is not None

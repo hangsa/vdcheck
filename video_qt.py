@@ -36,7 +36,8 @@ from video_core import (
     DEFAULT_BITRATE_KBPS, DEFAULT_SAMPLE_RATE_KHZ, EXTRACT_THUMB_W,
     VIDEO_EXTENSIONS, DocumentFormatError, VideoInfo, _cell_fg,
     _extract_sort_key, _header_text_with_arrow, _next_sort_state,
-    actual_seconds_for_token, build_poster_jobs, download_poster,
+    actual_seconds_for_token, build_poster_jobs, detect_hw_backends,
+    download_poster,
     extract_frame, format_title, guess_clipname_column, guess_link_columns,
     guess_partname_column, is_reverse_token, match_snapshots, parse_threshold,
     parse_time_token, parse_video_info, poster_default_dir,
@@ -487,6 +488,21 @@ SNAPSHOT_IDX_W = 45
 # 会让界面发涩。4 起步 —— 8 路实测收益已经饱和 (I/O 开始打架)。
 SNAPSHOT_PARALLEL = max(2, min(4, (os.cpu_count() or 2) - 2))
 
+# GPU 模式下抽帧的**并行路数** (2026-11-28)。用户拍板 = **2**。
+#
+# 为什么比 CPU 模式少: GPU 解码器**实例数有上限** (NVDEC 的 session
+# 有限), 超了会排队 —— 并行度开太大反而更慢。而且 GPU 模式下瓶颈
+# 已经从 CPU 转到 GPU, 再加 CPU 线程无益。
+SNAPSHOT_PARALLEL_GPU = max(1, min(2, (os.cpu_count() or 2) - 2))
+
+# GPU 路径**连续失败**多少次 → 关掉 GPU, 剩下的全走 CPU (2026-11-28)。
+#
+# 有些文件硬件解码器不支持 (实测: 444p 的直接失败无输出)。
+# 单个文件失败 → `video_core.extract_frame` 自己回退 CPU 重试。
+# 但如果**连续**这么多个都失败, 说明这台机器/这批文件的 GPU 路径
+# 根本不通 → 再试下去只是每个文件白花一次 ~90ms 的失败开销。
+_GPU_FAIL_THRESHOLD = 3
+
 # 自定义 role: 把单元格的抽帧状态递给 delegate (画面由 delegate 画)。
 # delegate **只认 role** —— `SnapshotDelegate.paint` 走 `index.data(...)`,
 # 不直接问 model.cell_state(); 否则这个 role 就是死的 (模型发了 dataChanged
@@ -870,7 +886,7 @@ class EnlargeDialog(QDialog):
 
 
 def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
-                     skip_cells, result_queue, parallel=None):
+                     skip_cells, result_queue, parallel=None, backend=None):
     """抽帧的 worker (后台线程组)。
 
     **只往队列里放磁盘路径** —— QPixmap 非线程安全, 加载留给主线程。
@@ -894,6 +910,14 @@ def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
     路径只被一条线程认领, 其余的换用 `名_1` / `名_2` 后缀。
 
     与主界面的「移动文件」同病同药 —— 那边用 `_1`/`_2` 后缀, 这边也是。
+
+    `backend` (2026-11-28, GPU 硬件解码): 给一个 `video_core.HwBackend`
+    就走 GPU 解码; None = 纯 CPU。
+    - **单个文件失败** → `video_core.extract_frame` 自己会回退 CPU 重试
+      (所以**单个**不支持硬解的文件不会拖累别人)。
+    - **连续失败自动切 CPU**: 连续 `_GPU_FAIL_THRESHOLD` 次都失败, 说明
+      这台机器/这批文件的 GPU 路径不通 → 剩下的**全走 CPU**, 免得每个
+      文件都白花一次失败的开销 (~90ms)。
     """
     total = len(files) * len(tokens)
     workers = max(1, int(parallel if parallel is not None
@@ -911,6 +935,10 @@ def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
     state = {'done': 0}
     # 已经认领过的输出路径 (归一化后) —— 防止两条线程写同一个文件
     claimed: set[str] = set()
+    # GPU 连续失败次数 (达到阈值 → 剩下的切 CPU)
+    state['gpu_fails'] = 0
+    # 当前实际用的后端 (None = 已切到 CPU) —— 报告给主线程显示
+    state['backend'] = backend
 
     def _next_task():
         try:
@@ -964,9 +992,37 @@ def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
                     output_dir, f"{base}_{n}_t{c + 1}_{time_token_to_string(token)}.png")
                 key = os.path.normcase(os.path.abspath(out_path))
             claimed.add(key)
-        if extract_frame(info.full_path, seconds, out_path):
+        # 用哪个后端抽这一格 —— **在锁里读** (另一条线程可能刚把 GPU 关掉)
+        with lock:
+            use_backend = state['backend']
+        if use_backend is None:
+            # 纯 CPU → **不传 backend 参数**。
+            #
+            # ⚠️ 这不是多余的讲究: 断言脚本把 `video_qt.extract_frame`
+            # 换成了**三个参数**的假函数 (`fake_extract(path, seconds,
+            # out_path)`) —— 多传一个 `backend=None` 关键字会让它抛
+            # TypeError, 那几轮抽帧就**一格都没抽出来**。
+            # 所以 CPU 路径必须**原样**用三个参数调。
+            ok = extract_frame(info.full_path, seconds, out_path)
+        else:
+            ok = extract_frame(info.full_path, seconds, out_path,
+                               backend=use_backend)
+        if ok:
+            # 成功 → GPU 连续失败计数**清零**
+            if use_backend is not None:
+                with lock:
+                    state['gpu_fails'] = 0
             result_queue.put(('cell_done', (r, c, out_path)))
         else:
+            if use_backend is not None:
+                # GPU 这格失败了 (extract_frame 内部已经回退过 CPU,
+                # 还是失败 = 连 CPU 都抽不出来 → 这一格是真的失败)
+                with lock:
+                    state['gpu_fails'] += 1
+                    fails = state['gpu_fails']
+                    if fails >= _GPU_FAIL_THRESHOLD:
+                        # 连续失败太多 → **关掉 GPU**, 剩下的走 CPU
+                        state['backend'] = None
             result_queue.put(('cell_failed', (r, c)))
         with lock:
             state['done'] += 1
@@ -988,7 +1044,11 @@ def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
 
     with lock:
         done = state['done']
+        # 报告**实际用的**后端 —— 主线程拿它更新状态行
+        # (GPU 连续失败被关掉时, 这里报的是 None = CPU)
+        final_backend = state['backend']
     result_queue.put(('done', (done, total, cancel_event.is_set())))
+    result_queue.put(('backend', final_backend))
 
 
 def _existing_worker(files, output_dir, cancel_event, result_queue):
@@ -1098,6 +1158,9 @@ class SnapshotDialog(QDialog):
         self._failed_count = 0
         self._cells_processed = 0
         self._total = len(self._files) * len(self._tokens)
+        # 本轮实际用的硬件解码后端 (None = 纯 CPU) —— 状态行要显示它
+        # (2026-11-28 GPU 加速)
+        self._active_backend = None
         # 「清除截图」用的两个标志:
         #   _cleared   —— 清除刚执行过。抽帧线程可能**正在抽**某一格, 那一格
         #                 随后报上来时直接删掉、不往界面上贴 (见 _mark_done)。
@@ -1140,6 +1203,14 @@ class SnapshotDialog(QDialog):
         browse_btn = QPushButton('浏览')
         browse_btn.clicked.connect(self._browse_output_dir)
         row1.addWidget(browse_btn)
+        # 「使用 GPU 加速」(2026-11-28 用户拍板): 默认勾 —— 能用就用
+        # (探测不到自动走 CPU, 用户无感)。取消勾 = 强制 CPU
+        # (省电 / 显卡占用高 / 排查问题时用)。
+        self.gpu_check = QCheckBox('使用 GPU 加速')
+        self.gpu_check.setChecked(True)
+        self.gpu_check.setToolTip(
+            '用显卡硬解抽帧 (更快)。不支持时自动回退到 CPU。')
+        row1.addWidget(self.gpu_check)
         # 「查看已有截图」在「开始截图」左边 —— 两个按钮职责分明:
         # 后者抽帧 (覆盖旧文件), 前者**只读**, 把上次截的图翻出来看。
         self.view_existing_btn = QPushButton('查看已有截图')
@@ -1533,11 +1604,25 @@ class SnapshotDialog(QDialog):
         self.view_existing_btn.setEnabled(False)
         self._update_clear_btn()   # 抽帧中不给「清除截图」
 
+        # ---- GPU 后端 (2026-11-28) ----
+        # 「使用 GPU 加速」勾了 + 探测到可用后端 → 走 GPU; 否则纯 CPU。
+        # 探测不到 (非 Windows / 没编硬解 / 没显卡) → None = CPU。
+        backend = None
+        if self.gpu_check.isChecked():
+            backends = detect_hw_backends()
+            if backends:
+                backend = backends[0]
+        self._active_backend = backend
+        # GPU 模式的并行路数**比 CPU 少** (GPU 解码器实例数有上限)
+        parallel = SNAPSHOT_PARALLEL_GPU if backend is not None \
+            else SNAPSHOT_PARALLEL
+
         self._result_queue = queue.Queue()
         self._worker_thread = threading.Thread(
             target=_snapshot_worker,
             args=(self._files, tokens, output_dir, self._cancel, self._pause,
                   set(saved.keys()), self._result_queue),
+            kwargs={'parallel': parallel, 'backend': backend},
             daemon=True,
         )
         self._worker_thread.start()
@@ -1678,6 +1763,9 @@ class SnapshotDialog(QDialog):
         elif msg_type == 'progress':
             done, total, current = payload
             self._update_status(done, total, current)
+        elif msg_type == 'backend':
+            # worker 报回来**实际用的**后端 (GPU 连续失败被关掉时是 None)
+            self._active_backend = payload
         elif msg_type == 'done':
             done, total, cancelled = payload
             self._on_snap_done(done, total, cancelled)
@@ -1781,7 +1869,10 @@ class SnapshotDialog(QDialog):
         if self._state != 'running':
             return
         suffix = f" ({current})" if current else ""
-        self.status_label.setText(f"抽帧中 {done}/{total}{suffix}")
+        # 后面标出当前走的是 GPU 还是 CPU (2026-11-28) —— 用户能一眼看出
+        # 「这次到底有没有用上显卡」。
+        tag = 'GPU' if self._active_backend is not None else 'CPU'
+        self.status_label.setText(f"抽帧中 {done}/{total}{suffix} [{tag}]")
 
     def _on_snap_done(self, done: int, total: int, cancelled: bool) -> None:
         self._poll_timer.stop()
@@ -1808,9 +1899,12 @@ class SnapshotDialog(QDialog):
             self.progress.setValue(0)
         else:
             status = '抽帧已取消' if cancelled else '抽帧完成'
+            # 末尾标出实际用的后端 (GPU / CPU) —— 2026-11-28
+            tag = 'GPU' if self._active_backend is not None else 'CPU'
             self.status_label.setText(
                 f"{status}: {done}/{total} "
-                f"({done - self._failed_count} 成功, {self._failed_count} 失败)")
+                f"({done - self._failed_count} 成功, {self._failed_count} 失败) "
+                f"[{tag}]")
             self.progress.setValue(self.progress.maximum())
         self._update_clear_btn()
 

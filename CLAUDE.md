@@ -50,18 +50,18 @@ The pure functions in `video_core.py` (`parse_video_info`, `parse_threshold`, `f
 
 ## Architecture
 
-Three modules, ~5.2k lines total:
+Three modules, ~5.4k lines total:
 
 | File | Role |
 |---|---|
-| `video_core.py` (1372) | Pure logic. **No Qt, no Tk.** |
-| `video_qt.py` (3788) | The whole Qt GUI: models, main window, snapshot dialog, poster dialog, zoom window. |
+| `video_core.py` (1527) | Pure logic. **No Qt, no Tk.** |
+| `video_qt.py` (3882) | The whole Qt GUI: models, main window, snapshot dialog, poster dialog, zoom window. |
 | `video_checker.py` (39) | Entry point + re-exports of `video_core` names. **CRLF line endings.** |
 
 **Video analysis** (`video_core.py`, pure functions, testable in isolation):
 - `scan_video_files(directory, recursive)` — enumerates files matching `VIDEO_EXTENSIONS` (36 extensions, case-insensitive; `os.walk` when recursive, `os.listdir` otherwise, unsorted)
 - `run_ffprobe(file_path)` — invokes ffprobe with a 30s timeout, returns parsed JSON or `None`. Hides the console window via `STARTUPINFO`/`CREATE_NO_WINDOW`, **guarded by `sys.platform == 'win32'`** (before 2026-10-27 there was **no** guard — the worker thread died on macOS/Linux)
-- `extract_frame(input_path, seconds, output_path)` — ffmpeg, writes a **640px-wide PNG**
+- `extract_frame(input_path, seconds, output_path, backend=None)` — ffmpeg, writes a **640px-wide PNG**. `backend` is an optional `HwBackend` (GPU hardware decode); `None` = the pure-CPU path. A GPU attempt that fails is retried on the CPU — see the "GPU 硬件解码" section below
 - `format_frame_rate(fps)` → the frame-rate **display** string: 3 decimals with trailing zeros stripped (at least 2 decimals) — `23.976` / `29.97` / `59.94` / `25.00`. Two decimals would render NTSC's `24000/1001` as **23.98**, a rate that does not exist (the user reported it 2026-11-04); 29.97 and 59.94 are exact at two decimals, only 23.976 loses information. `frame_rate_fps` keeps the raw float (sorting + the timepoint math are unaffected).
 - `parse_video_info(data, full_path, base_path, bitrate_std, sample_rate_std)` — extracts resolution, fps, bitrate (prefers stream-level over format-level), codecs, channels, sample rate, duration, size, container format, and relative path into a `VideoInfo` dataclass. `is_passing` requires **both** `bitrate_kbps >= bitrate_std` AND `sample_rate_passing` (no audio stream counts as passing)
 - `parse_threshold(text)` — parses a threshold; rejects non-positive **and** `inf`/`nan`
@@ -107,7 +107,7 @@ Three modules, ~5.2k lines total:
 - directory scan — `base_path = directory` (relative paths anchored to the picked folder)
 - drag-dropped files — `base_path = os.path.dirname(files[0])` so the first file shows `./<title>` in the title column
 
-**Parallelism** (2026-11-28) — both heavy paths are now **parallel**. No GPU is involved anywhere: ffprobe only parses container metadata (it never decodes a frame), and ffmpeg frame extraction decodes on the CPU.
+**Parallelism** (2026-11-28) — both heavy paths are now **parallel**. The **detection** path is pure CPU (ffprobe only parses container metadata — it never decodes a frame, so a GPU decoder has nothing to accelerate there); the **snapshot** path can optionally use the GPU (see the "GPU 硬件解码" section below).
 
 - **Detection — parallel ffprobe** (`video_core.run_ffprobe_many`). `ffprobe` accepts **only one input per invocation** (measured: `ffprobe … a.mp4 b.mp4` → `Argument 'b.mp4' provided as input filename, but 'a.mp4' was already specified.`, exit 1; `-i a.mp4 -i b.mp4` probes only the first), so "one process for many files" is impossible — **parallel** is the only lever. Measured on 80 × 1080p files: serial 1.42s → 8-way parallel 0.22s (**6.4×**). A single file costs ~20ms with `user ≈ real` time — it is **CPU-bound, not I/O-bound**, so the core count is the limit.
   - `FFPROBE_PARALLEL = max(2, min(8, cpu_count() - 2))` — two cores are left for the GUI (the main thread is still painting, sorting and decoding PNGs).
@@ -137,6 +137,29 @@ The 浏览 button picks a **parent** folder and appends the fixed subfolder (`F\
 
 **Snapshot dialog** — `SnapshotDialog(QDialog)` (modal) with `SnapshotGridModel` + `SnapshotDelegate` + `EnlargeDialog`. The grid is a `QTableView` (rows = files, columns = timestamps) painting `QPixmap` thumbnails via a delegate — not a `QTableWidget` of labels, so the grid area holds no child windows. Only the **320px** thumbnail stays in memory; the 640px original is re-loaded **from disk** by the zoom window. The grid's row height is **`SNAPSHOT_ROW_H` (188px = 180 + 8)** so the 320×180 thumbnail is drawn at its natural size — the delegate scales the pixmap to fit the cell (`KeepAspectRatio`), so a short row crushes it (this was a real bug: Qt's default 30px row rendered it at 53×30). Extraction runs on a **plain daemon thread** (not a `QThread`) so the dialog can be closed mid-run without `abort`; the cancel flag is only checked between cells, so an already-running ffmpeg is not killed.
 - **Pause / resume** (2026-11-04): the action button is three-state (`开始截图` → `截图中` → `继续截图`). A second `threading.Event` (`_pause`) pauses the worker **between cells**. On resume, if the timepoint list is **unchanged** the *same* worker is woken up — nothing is re-extracted; if the timepoints **changed**, the current round finishes and a **second round starts automatically** (`_restart_after_done`): the new timepoints are extracted, the already-captured ones are skipped. The skip key is `(row, token)` — **not** the column index, which shifts when timepoints are added/removed. Restarting the worker directly would be wrong: the old worker may still be extracting a cell, and two workers writing the same PNG corrupt it. `_drain_pending()` (before pausing and before resuming) flushes the message queue so "already captured" is judged on an up-to-date model — otherwise the cell that just finished gets extracted a second time.
+
+**GPU 硬件解码** (2026-11-28) — the snapshot extraction can use the GPU. Only the **extraction** path, never the detection path (ffprobe parses container metadata and **decodes no frames** — a GPU decoder has nothing to accelerate there).
+
+- **Backends** (`video_core.HW_BACKENDS`, tried in order): `d3d11va` (primary — Windows-generic, works on NVIDIA/AMD/Intel), `cuda` (NVIDIA), `qsv` (Intel). `detect_hw_backends()` probes the machine and returns the usable ones; it is **win32-only** and **cached** (`@lru_cache`) — probing is a subprocess call, it must not run per file.
+- **Why `d3d11va` and not `cuda`**: both drive the **same** hardware (the NVDEC engine on an NVIDIA card) — only the entry point differs, and the throughput is set by the hardware, not the entry point. This app extracts a **single frame** and the PNG encode **must happen on the CPU**, so the frame has to be copied back to system memory either way → the two paths differ by **< 10%** (probably not measurable). `d3d11va` also covers every GPU brand, needs **no extra DLL** (`d3d11.dll` ships with Windows), and uses one filter template for all backends.
+- **Two ffmpeg traps, both measured (2026-11-28)**:
+  - **`-hwaccel_output_format` must be given explicitly.** Without it ffmpeg **silently falls back to software decode** — no error, but no GPU either. Every backend therefore sets it.
+  - **`hwaccel` and the filter chain must be paired.** `scale_cuda` only accepts cuda frames, `scale` only accepts software frames; mixing them fails with *"Impossible to convert between the formats"*. The `cuda` backend therefore has its own template (`scale_cuda=… ,hwdownload,format=nv12`) and the others share `hwdownload,format=nv12,scale=…`.
+- **Per-file CPU fallback is mandatory.** Some files cannot be hardware-decoded at all (e.g. 444p) — the GPU path then **fails outright with no output** (it does not merely get slower). `video_core.extract_frame(path, seconds, out, backend=…)` tries the GPU path and, on failure, retries on the CPU.
+- **`extract_frame` stays backward compatible**: `backend` is an optional keyword; the existing three-argument call is unchanged. The worker calls it **without** the `backend` keyword on the CPU path — the assertion scripts replace `video_qt.extract_frame` with three-argument fakes, and an extra `backend=None` would raise `TypeError` and silently extract **nothing**.
+- **Consecutive GPU failures turn the GPU off** (`_GPU_FAIL_THRESHOLD = 3`): if the GPU path fails three times in a row, the rest of the round goes to the CPU — otherwise every remaining file pays a ~90 ms failed attempt. The worker reports the backend actually used back to the GUI via a `('backend', …)` message.
+- **Parallel width depends on the backend**: `SNAPSHOT_PARALLEL` (CPU, up to 4) vs `SNAPSHOT_PARALLEL_GPU` (**2**, user decision) — GPU decoder instances are limited (NVDEC sessions) and the bottleneck has moved off the CPU.
+- **UI**: a 「使用 GPU 加速」 checkbox on the snapshot dialog's top row, **checked by default**. The status line shows `[GPU]` or `[CPU]` so the user can see which path actually ran.
+
+> ⚠️ **The GPU path is NOT verified on macOS.** This machine's ffmpeg reports an **empty** `-hwdecoders` list (the hardware-decoder wrappers are not compiled in), so the GPU path always fails here and falls back to the CPU. What the assertion script covers on macOS is the *logic* (probing, backend table, argument assembly, **fallback**, checkbox, parallel width, consecutive-failure switch-off). **Real GPU execution, pixel-for-pixel equality with the CPU path, and the actual speed-up must be verified on Windows** — see the checklist below.
+
+**Windows 实机验证清单** (cannot be done on macOS):
+1. `ffmpeg -hide_banner -hwaccels` lists `d3d11va`; `-hwdecoders` is non-empty
+2. A 1080p H.264 file extracts a frame via the GPU path and the PNG **matches the CPU path pixel-for-pixel**
+3. A long-GOP / 4K file is measurably faster on the GPU path (expected 5-20×)
+4. A 444p file (no hardware decode) falls back to the CPU and still produces an image
+5. The status line shows `[GPU]` during a GPU run and `[CPU]` after the switch-off
+
 
 **Timepoint rows** (2026-11-04) — each timepoint is a **group**: `[QLineEdit][× delete]`, and a **reverse** one also carries a bold **`R`** label in front (forward ones carry **no** label). The kind is **正** (from the start) or **逆** (from the end: the actual capture moment is `duration_seconds - entered`, so it is computed **per video**). The kind is chosen **when adding** — the `+` button carries a menu (正时间点 / 逆时间点). The three defaults are 正 / 正 / **逆** (the third one, `00:01:00:00`, is a minute from the end). A reverse timepoint is stored with an **`R` marker** (`R00:01:00:00`) — that is what ends up in the file name (`…_t3_R00-01-00-00.png`), so the type survives and 正/逆 with the same number never collide. The grid header renders it as `T3: R00-01-00-00` — **the same shape as the file name**. **Every timepoint can be deleted, including the defaults** (this replaced the old "no delete button" rule — the user asked for it).
 
