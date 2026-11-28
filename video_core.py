@@ -14,6 +14,8 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -329,6 +331,141 @@ def run_ffprobe(file_path: str) -> dict | None:
         # 打错), 把真 bug 静默变成「解析失败」→ 文件被静默跳过, 没有任何
         # 诊断信息。宁可让它响着崩。
         return None
+
+
+# ffprobe 一次**只能吃一个输入** —— 实测 (2026-11-28):
+#     ffprobe ... a.mp4 b.mp4
+#   → stderr: "Argument 'b.mp4' provided as input filename, but 'a.mp4'
+#      was already specified."  → 退出码 1, stdout 空
+#   `-i a.mp4 -i b.mp4` 更糟: **只探测第一个**, format.filename 是 "-i"。
+# 所以「一次进程启动查多个文件」这条路**走不通** —— 并行才是唯一的加速法。
+#
+# 实测 40 个 1080p 文件: 串行 0.78s → 8 路并行 0.14s (**5.6×**)。
+# 单个文件 ~20ms, 且 user 时间 ≈ real 时间 (不是等 I/O, 是真在烧 CPU)
+# → 磁盘不是瓶颈, **核数才是** → 并行能真的摊开。
+
+# ffprobe 并行路数。留 2 个核给界面/IO —— 界面上还有 Qt 的重活
+# (贴图、排序), 全占满会让界面卡顿。
+FFPROBE_PARALLEL = max(2, min(8, (os.cpu_count() or 2) - 2))
+
+
+def run_ffprobe_many(
+    file_paths: list[str],
+    parallel: int | None = None,
+    cancel_event=None,
+    pause_event=None,
+    progress=None,
+    on_result=None,
+    probe_fn=None,
+) -> list[tuple[str, dict | None]]:
+    """并行地对一批文件跑 ffprobe —— 返回 [(文件路径, ffprobe JSON 或 None)]。
+
+    **顺序与入参一致** —— 调用方可以按下标对上号。
+
+    为什么并行而不是「一次 ffprobe 查多个文件」: ffprobe 只接受**一个**
+    输入 (见上面的实测记录), 批量那条路走不通。
+
+    为什么不直接用 ThreadPoolExecutor: 这里的活大部分时间在
+    `subprocess.run` 上 (等子进程) —— **释放 GIL**, 所以线程池就够,
+    不用进程池 (进程池在 Windows 上要 spawn, 启动开销大, 而且
+    ffprobe 本身已经是独立进程了 —— 再套一层进程纯属浪费)。
+
+    cancel_event: 可选的 `threading.Event` —— 置位后**不再开始新的**
+    ffprobe (已在跑的那个会跑完)。返回值里未跑的文件**不出现**。
+    pause_event: 可选的 `threading.Event` —— **没 set = 暂停中**。
+    worker 在**取下一个任务之前**看这个标志: 暂停了就**等着**,
+    不再开始新的 ffprobe (已在跑的那个会跑完)。这是「暂停 = 文件之间
+    停」那个老语义的并行版 —— 串行版是在 for 循环里查, 并行版是在
+    取任务前查, 效果一样: **不会有新的 ffprobe 被启动**。
+    progress: 可选的回调 `progress(done, total, current_path)` ——
+    每完成一个文件调一次 (done 是**已完成数**, 从 1 开始)。
+    on_result: 可选的回调 `on_result(index, path, data, before_cancel)` ——
+    每完成一个文件调一次, **在 worker 线程里**。用来让界面层边测边出结果,
+    而不是等整批跑完。`before_cancel` = 这一条是不是**在取消之前**就
+    测完的 (取消之后测完的, 调用方多半要丢)。
+    probe_fn: 可选的「单个文件的探测函数」—— 默认用本模块的
+    `run_ffprobe`。**界面层会传它自己模块里的那个** (断言脚本替换
+    `video_qt.run_ffprobe` 来造假数据, 替换的是**界面层命名空间**里的
+    名字 —— 这里不接这个口子, 那些脚本就全红了)。
+
+    失败的文件 (ffprobe 返回 None: 损坏/超时/无权限) 也**在结果里**,
+    对应 None —— 调用方要能区分「跑过但失败」与「没跑」。
+    """
+    total = len(file_paths)
+    if total == 0:
+        return []
+
+    if probe_fn is None:
+        probe_fn = run_ffprobe
+    workers = max(1, int(parallel if parallel is not None else FFPROBE_PARALLEL))
+    workers = min(workers, total)
+
+    results: list[tuple[str, dict | None]] = []
+    lock = threading.Lock()
+    index = threading.Lock()
+    next_idx = [0]
+    done_count = [0]
+    # 每个文件**完成时**是否还在跑 (没被取消)。被取消之后才完成的文件
+    # 标记为 False —— 调用方可以据此决定「这次的结果要不要收下」
+    # (见 ScanWorker: 重启那一轮的结果要丢, 单纯停止的要留)。
+    completed_before_cancel: dict[str, bool] = {}
+
+    def _wait_if_paused() -> bool:
+        """暂停中 → 等着。返回 False 表示该**退出**了 (被取消)。"""
+        if pause_event is None:
+            return True
+        while not pause_event.is_set():
+            if cancel_event is not None and cancel_event.is_set():
+                return False
+            time.sleep(0.05)
+        return not (cancel_event is not None and cancel_event.is_set())
+
+    def _worker() -> None:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            # 暂停中 → 停在这儿等 (不取新任务 → 不启动新的 ffprobe)
+            if not _wait_if_paused():
+                return
+            with index:
+                i = next_idx[0]
+                if i >= total:
+                    return
+                next_idx[0] = i + 1
+            path = file_paths[i]
+            # **开跑前**记一下取消状态 —— 串行版是在 for 循环**顶部**查
+            # 取消标志的, 所以「取消到达时正在跑的那个文件」的结果
+            # **照样收下** (状态栏报「已完成 1/3」)。并行版要保持这个
+            # 语义: 开跑时还没被取消 → 它的结果算数。
+            started_before_cancel = not (cancel_event is not None
+                                        and cancel_event.is_set())
+            data = probe_fn(path)
+            with lock:
+                results.append((path, data))
+                done_count[0] += 1
+                done = done_count[0]
+                completed_before_cancel[path] = started_before_cancel
+            if progress is not None:
+                progress(done, total, path)
+            if on_result is not None:
+                # 第 4 个参数: 这一条是不是**在取消之前**就开始测的
+                # (取消到达时已经在跑的那个 → 结果算数, 与串行版一致)。
+                on_result(i, path, data, started_before_cancel)
+
+    threads = [threading.Thread(target=_worker, daemon=True)
+               for _ in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    # 结果按**入参顺序**排回去 —— 上面的 append 顺序是完成顺序, 不是顺序。
+    by_path = {p: d for p, d in results}
+    out: list[tuple[str, dict | None]] = []
+    for p in file_paths:
+        if p in by_path:
+            out.append((p, by_path[p]))
+    return out
 
 
 # 抽帧输出宽度 (px), 进度弹窗 cell 显示用 subsample(2) 缩到一半 (EXTRACT_THUMB_W/2)

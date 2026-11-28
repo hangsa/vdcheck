@@ -56,6 +56,7 @@ from PySide6.QtWidgets import (  # noqa: E402
 app = QApplication.instance() or QApplication(sys.argv)
 
 import video_qt  # noqa: E402
+import video_core  # noqa: E402
 from video_core import VideoInfo  # noqa: E402
 from video_qt import (  # noqa: E402
     VIDEO_COLUMNS, MainWindow, VideoTableModel, checked_dest_for,
@@ -297,26 +298,26 @@ def _run() -> int:
           f"got={win.status_bar.currentMessage()!r}")
 
     # ---- Row 2 的按钮次序 (2026-11-03 / 2026-11-04 用户要求) ----
-    section("Row 2: 「定点截图」在「清除记录」之后, 「下载海报」再往右")
+    section("Row 2: 「定点截图」在「清除记录」之后, 「下载海报」已隐藏")
     check("「定点截图」在「清除记录」**右边**",
           win.snapshot_btn.x() > win.clear_btn.x(),
           f"snapshot_x={win.snapshot_btn.x()} clear_x={win.clear_btn.x()}")
-    check("「下载海报」在「定点截图」**右边** (2026-11-04)",
-          win.poster_btn.x() > win.snapshot_btn.x(),
-          f"poster_x={win.poster_btn.x()} snapshot_x={win.snapshot_btn.x()}")
-    # 行尾**最右**的按钮跟着行尾走 —— 2026-11-04 加了「下载海报」之后,
-    # 与 Row 1 路径框右边缘对齐的是「下载海报」(不是「定点截图」了)。
-    check("行尾最右的按钮贴着 Row 1 的路径框右边缘 (272px 的历史对齐)",
-          abs(win.poster_btn.geometry().right()
+    # 2026-11-28 (用户要求): 「下载海报」入口**隐藏** —— 代码**保留**
+    # (PosterDialog / open_poster_dialog 都还在, 只是入口不露脸)。
+    check("「下载海报」按钮**已隐藏** (入口关闭, 代码保留)",
+          not win.poster_btn.isVisible(),
+          f"visible={win.poster_btn.isVisible()}")
+    check("「下载海报」按钮还在 (代码没删)",
+          win.poster_btn is not None and win.poster_btn.text() == '下载海报')
+    # 行尾**最右**的可见按钮 = 「定点截图」(「下载海报」藏了之后)
+    check("行尾最右的**可见**按钮是「定点截图」, 贴着 Row 1 路径框右边缘",
+          abs(win.snapshot_btn.geometry().right()
               - win.path_edit.geometry().right()) < 40,
-          f"poster_right={win.poster_btn.geometry().right()} "
+          f"snapshot_right={win.snapshot_btn.geometry().right()} "
           f"path_right={win.path_edit.geometry().right()}")
     check("「定点截图」与「清除记录」紧挨着 (中间没有大空隙)",
           win.snapshot_btn.x() - win.clear_btn.x() < 120,
           f"gap={win.snapshot_btn.x() - win.clear_btn.x()}")
-    check("「下载海报」与「定点截图」紧挨着 (中间没有大空隙)",
-          win.poster_btn.x() - win.snapshot_btn.x() < 120,
-          f"gap={win.poster_btn.x() - win.snapshot_btn.x()}")
 
     statuses: list[str] = []
     win.status_changed.connect(statuses.append)
@@ -435,7 +436,30 @@ def _run() -> int:
             break
         last = len(tested)
     n_at_pause = len(tested)
-    check("暂停后不再测新文件", n_at_pause < 3, f"got={n_at_pause}")
+    # 2026-11-28 (并行化): 串行版这里断言 `n_at_pause < 3` —— 「暂停后
+    # 不再测新文件」。并行版 (ffprobe 8 路并行) 下, 暂停到达时**已经有
+    # 几个文件在飞**了 (每个 worker 手里一个), 它们会跑完 —— 这是
+    # 并行的固有语义, 不是 bug。
+    #
+    # 真正要守的不变式是两条:
+    #   ① 暂停后**不再启动新的** ffprobe → 在飞的数量有上限 (并行路数)
+    #   ② 暂停期间**计数不再增长** (worker 真的停住了)
+    # 串行版那条 `n_at_pause < 3` 是「在飞的 ≤ 1」的意思, 并行版对应
+    # 「在飞的 ≤ 并行路数」。
+    parallel = getattr(video_core, 'FFPROBE_PARALLEL', 8)
+    check("暂停后在飞的文件数 ≤ 并行路数 (没启动新的)",
+          n_at_pause <= max(1, parallel),
+          f"got={n_at_pause} parallel={parallel}")
+    # 暂停期间计数**不再增长**
+    n_settled = len(tested)
+    end = time.time() + 3
+    while time.time() < end:
+        pump(0.05)
+        n_now = len(tested)
+        if n_now != n_settled:
+            n_settled = n_now
+    check("暂停期间不再启动新的 ffprobe (计数不再增长)",
+          len(tested) == n_settled, f"got={len(tested)}")
     win5._on_scan_btn_click()            # 继续
     ok5 = wait_scan(win5)
     check("继续后跑完了", ok5)

@@ -839,9 +839,11 @@ def test_main_window_button():
     app.processEvents()
     try:
         check('主窗口有「下载海报」按钮', hasattr(win, 'poster_btn'))
-        check('「下载海报」在「定点截图」右边',
-              win.poster_btn.x() > win.snapshot_btn.x(),
-              f"poster={win.poster_btn.x()} snapshot={win.snapshot_btn.x()}")
+        # 2026-11-28 (用户要求): 「下载海报」入口**隐藏** —— 代码保留
+        # (PosterDialog / open_poster_dialog 都还在, 随时能接回去)。
+        check('「下载海报」按钮**已隐藏** (入口关闭, 代码保留)',
+              not win.poster_btn.isVisible(),
+              f"visible={win.poster_btn.isVisible()}")
         check('「下载海报」文字',
               win.poster_btn.text() == '下载海报',
               f"got={win.poster_btn.text()!r}")

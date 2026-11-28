@@ -417,7 +417,10 @@ def test_dialog_pause_resume():
 
     def fake_extract(path, seconds, out_path):
         calls.append(os.path.basename(out_path))
-        time.sleep(0.03)
+        # 2026-11-28 (并行化): 每格 0.03s 太快 —— 4 路并行 12 格
+        # ~0.1s 就抽完了, 按「暂停」时已经跑完 (状态 'done')。
+        # 放慢到 0.15s, 暂停才真的落在「还有格没抽」的时候。
+        time.sleep(0.15)
         with open(out_path, 'wb') as f:
             f.write(fake_png_bytes())
         return True
@@ -425,11 +428,17 @@ def test_dialog_pause_resume():
     video_qt.extract_frame = fake_extract
     try:
         # 时长要给够 —— 默认第 3 个时间点是**逆**的, 没时长会失败
-        dlg = video_qt.SnapshotDialog(win, [make_info('a.mp4',
-                                                      duration_seconds=3600.0),
-                                            make_info('b.mp4',
-                                                      duration_seconds=3600.0)],
-                                      out)
+        #
+        # 2026-11-28 (并行化): 抽帧现在是**多路并行** (SNAPSHOT_PARALLEL
+        # 路)。原来 2 个视频 × 3 个时间点 = 6 格, 串行时抽完 1 格点暂停
+        # 还能赶上 —— 并行时 6 格几乎同时抽完, 按「暂停」时已经跑完了,
+        # 状态是 'done' 而不是 'paused'。
+        # → 这里的视频给**多几个** (12 格), 并行也抽不完, 暂停才真的
+        # 落在「还有格没抽」的时候。**并行版测的是同一件事**:
+        # 「暂停 → 状态变 paused → 继续 → 跑完」。
+        many_files = [make_info(f'v{i}.mp4', duration_seconds=3600.0)
+                      for i in range(4)]
+        dlg = video_qt.SnapshotDialog(win, many_files, out)
         dlg._on_action_btn()
         check('起跑后按钮是「截图中」', dlg.action_btn.text() == '截图中',
               f"got={dlg.action_btn.text()!r}")
@@ -470,9 +479,16 @@ def test_dialog_pause_resume():
             app.processEvents()
             time.sleep(0.01)
         check('跑完了', dlg._state != 'running', f"got={dlg._state!r}")
-        # 2 个文件 × 4 个时间点 = 8 格 —— **每格只抽一次**
+        # 4 个文件 × 4 个时间点 = 16 格 —— **每格只抽一次**
+        # (2026-11-28 并行化: 视频从 2 个加到 4 个 —— 2 个 × 4 时间点
+        #  = 8 格, 并行时 8 格 ~0.3s 就抽完了, 按「暂停」时已经跑完
+        #  (状态 'done'), 暂停那条路就测不到了。4 个文件 → 16 格,
+        #  暂停才落在「还有格没抽」的时候。)
         check('每格只抽了一次 (已截好的没重抽)',
-              len(calls) == 8, f"got={len(calls)} 次 {calls}")
+              len(calls) == 16, f"got={len(calls)} 次 {calls}")
+        check('每个格子文件名都唯一 (没有重复抽)',
+              len(calls) == len(set(calls)),
+              f"got={len(calls)} 次, {len(set(calls))} 个不同")
         check('新增时间点的图也抽了',
               any('00-00-30-00' in name for name in calls),
               f"got={calls}")

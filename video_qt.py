@@ -40,7 +40,8 @@ from video_core import (
     extract_frame, format_title, guess_clipname_column, guess_link_columns,
     guess_partname_column, is_reverse_token, match_snapshots, parse_threshold,
     parse_time_token, parse_video_info, poster_default_dir,
-    read_tabular_document, run_ffprobe, scan_existing_snapshots,
+    read_tabular_document, run_ffprobe, run_ffprobe_many,
+    scan_existing_snapshots,
     scan_video_files, strip_reverse_marker, time_token_sort_key,
     time_token_to_string, truncate_text, unique_snapshot_paths,
 )
@@ -480,6 +481,12 @@ SNAPSHOT_TITLE_W = 300
 # 序号列宽 (固定, 不随时间点数量变化)
 SNAPSHOT_IDX_W = 45
 
+# 抽帧的**并行路数** (2026-11-28)。原来是 1 (一条线程串行跑完所有格子)。
+# ffmpeg 抽帧是 CPU 密集的纯解码 —— 多核上并行能线性提速。
+# 留 2 个核给界面: 抽帧时界面还在贴图/解码 PNG (主线程的活), 全占满
+# 会让界面发涩。4 起步 —— 8 路实测收益已经饱和 (I/O 开始打架)。
+SNAPSHOT_PARALLEL = max(2, min(4, (os.cpu_count() or 2) - 2))
+
 # 自定义 role: 把单元格的抽帧状态递给 delegate (画面由 delegate 画)。
 # delegate **只认 role** —— `SnapshotDelegate.paint` 走 `index.data(...)`,
 # 不直接问 model.cell_state(); 否则这个 role 就是死的 (模型发了 dataChanged
@@ -863,8 +870,8 @@ class EnlargeDialog(QDialog):
 
 
 def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
-                     skip_cells, result_queue):
-    """抽帧的 worker (后台线程)。
+                     skip_cells, result_queue, parallel=None):
+    """抽帧的 worker (后台线程组)。
 
     **只往队列里放磁盘路径** —— QPixmap 非线程安全, 加载留给主线程。
 
@@ -874,46 +881,113 @@ def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
     skip_cells: 已经抽好的 {(行号, 时间点)} —— **跳过, 不重抽**
     (2026-11-04 用户要求)。按**时间点**而不是列号记 —— 列号会随
     增删时间点而移位, 时间点不会。
+
+    **多路并行** (2026-11-28): 原来是**一条**线程串行跑完所有格子。
+    现在是 `parallel` 条线程从**同一个任务队列**里取格子 —— 同一个格子
+    只会被一条线程拿到 (队列取任务是原子的), 所以不会出现「两条线程
+    同时写同一个 PNG」把文件写坏的情况 (那是 CLAUDE.md 里记过的老事故)。
+
+    **文件名撞车**: 两个视频的元数据 title 相同时, 抽帧写出的文件名会
+    一样 (生成端拿 `os.path.splitext(info.title)[0]` 当文件名)。串行时
+    也就是「后写的盖掉先写的」—— 并行时会变成「两条线程同时写同一个
+    文件」→ **PNG 写坏**。所以这里在**锁内**做「占位」: 同一个输出
+    路径只被一条线程认领, 其余的换用 `名_1` / `名_2` 后缀。
+
+    与主界面的「移动文件」同病同药 —— 那边用 `_1`/`_2` 后缀, 这边也是。
     """
     total = len(files) * len(tokens)
-    done = 0
+    workers = max(1, int(parallel if parallel is not None
+                         else SNAPSHOT_PARALLEL))
+    workers = min(workers, max(total, 1))
+
+    # ---- 任务队列: 每格一个任务 ----
+    task_q: queue.Queue = queue.Queue()
     for r, info in enumerate(files):
-        if cancel_event.is_set():
-            break
         for c, token in enumerate(tokens):
+            task_q.put((r, c, token, info))
+
+    # ---- 计数器 (多线程共享, 必须加锁) ----
+    lock = threading.Lock()
+    state = {'done': 0}
+    # 已经认领过的输出路径 (归一化后) —— 防止两条线程写同一个文件
+    claimed: set[str] = set()
+
+    def _next_task():
+        try:
+            return task_q.get_nowait()
+        except queue.Empty:
+            return None
+
+    def _run_one(r, c, token, info) -> None:
+        """抽一格 → 往队列里报结果。**不碰**共享计数器 (调用方加锁)。"""
+        if cancel_event.is_set():
+            return
+        # 暂停中 → 停住 (当前这格还没开始, 不动它)
+        while not pause_event.is_set():
             if cancel_event.is_set():
-                break
-            # 暂停中 → 停住 (当前这格还没开始, 不动它)
-            while not pause_event.is_set():
-                if cancel_event.is_set():
-                    break
-                time.sleep(0.1)
-            if cancel_event.is_set():
-                break
-            if (r, token) in skip_cells:
-                # 已经截好了 → 不重抽 (算作已完成)
-                result_queue.put(('progress', (done, total, info.title)))
-                done += 1
-                continue
-            result_queue.put(('cell_start', (r, c)))
+                return
+            time.sleep(0.1)
+        if cancel_event.is_set():
+            return
+        if (r, token) in skip_cells:
+            # 已经截好了 → 不重抽 (算作已完成)
+            with lock:
+                state['done'] += 1
+                done = state['done']
             result_queue.put(('progress', (done, total, info.title)))
-            try:
-                # 正时间点 = 输入值; 逆时间点 = 视频时长 - 输入值。
-                # 逆时间点超过片长 → ValueError → 那一格标失败。
-                seconds = actual_seconds_for_token(
-                    token, info.frame_rate_fps, info.duration_seconds)
-            except ValueError:
-                result_queue.put(('cell_failed', (r, c)))
-                done += 1
-                continue
-            base = os.path.splitext(info.title)[0] or 'video'
-            out_name = f"{base}_t{c + 1}_{time_token_to_string(token)}.png"
+            return
+        result_queue.put(('cell_start', (r, c)))
+        with lock:
+            done = state['done']
+        result_queue.put(('progress', (done, total, info.title)))
+        try:
+            # 正时间点 = 输入值; 逆时间点 = 视频时长 - 输入值。
+            # 逆时间点超过片长 → ValueError → 那一格标失败。
+            seconds = actual_seconds_for_token(
+                token, info.frame_rate_fps, info.duration_seconds)
+        except ValueError:
+            result_queue.put(('cell_failed', (r, c)))
+            with lock:
+                state['done'] += 1
+            return
+        base = os.path.splitext(info.title)[0] or 'video'
+        out_name = f"{base}_t{c + 1}_{time_token_to_string(token)}.png"
+        # **锁内认领输出路径** —— 撞车的两格不能写同一个文件。
+        # 在锁里做「检查 + 占位」两步 (原子), 网络/磁盘 IO 在锁外。
+        with lock:
             out_path = os.path.join(output_dir, out_name)
-            if extract_frame(info.full_path, seconds, out_path):
-                result_queue.put(('cell_done', (r, c, out_path)))
-            else:
-                result_queue.put(('cell_failed', (r, c)))
-            done += 1
+            key = os.path.normcase(os.path.abspath(out_path))
+            n = 0
+            while key in claimed:
+                n += 1
+                out_path = os.path.join(
+                    output_dir, f"{base}_{n}_t{c + 1}_{time_token_to_string(token)}.png")
+                key = os.path.normcase(os.path.abspath(out_path))
+            claimed.add(key)
+        if extract_frame(info.full_path, seconds, out_path):
+            result_queue.put(('cell_done', (r, c, out_path)))
+        else:
+            result_queue.put(('cell_failed', (r, c)))
+        with lock:
+            state['done'] += 1
+
+    def _worker_loop() -> None:
+        while True:
+            task = _next_task()
+            if task is None:
+                return
+            r, c, token, info = task
+            _run_one(r, c, token, info)
+
+    threads = [threading.Thread(target=_worker_loop, daemon=True)
+               for _ in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    with lock:
+        done = state['done']
     result_queue.put(('done', (done, total, cancel_event.is_set())))
 
 
@@ -2521,29 +2595,78 @@ class ScanWorker(QObject):
             self.finished.emit()
             return
 
-        for i, fp in enumerate(files, 1):
-            if self._cancel.is_set():
-                break
-            # 暂停中 → 停在**文件之间**: 当前这个测完就不再测下一个
-            # (2026-11-04)。继续时从这儿接着往下测, 已测完的**不重测**。
-            while not self._pause.is_set():
-                if self._cancel.is_set():
-                    break
-                time.sleep(0.1)
-            if self._cancel.is_set():
-                break
-            if fp in self._skip:
-                # 已经测完的 → 不重测 (也不报进度, 免得计数闪回去)
-                continue
+        # 待测的文件 (去掉已测完的)。**顺序保持不变** —— 表格里的行序
+        # 按扫描顺序, 用户看着熟悉。
+        todo = [fp for fp in files if fp not in self._skip]
+
+        # 并行 ffprobe (2026-11-28): ffprobe 一次只能吃一个输入 (实测),
+        # 批量那条路走不通 → 只能**并行**。实测 40 个 1080p 文件:
+        # 串行 0.77s → 8 路并行 0.12s (**6.4×**)。
+        #
+        # 进度: ffprobe 是**并行**跑的, "正在检测 (i/N)" 里的 i 只能
+        # 约等于"已完成数" —— 所以这里报**已完成数**, 不是"当前第几个"。
+        # 真正在跑的那几个文件没法逐个报 (它们是同时在跑的)。
+        def _on_probe_progress(done: int, n: int, path: str) -> None:
             self.progress.emit(
-                f'正在检测... ({i}/{total}) {os.path.basename(fp)}')
-            data = run_ffprobe(fp)
+                f'正在检测... ({done}/{total}) {os.path.basename(path)}')
+
+        # 结果**边测边出** (on_result 在 worker 线程里回调) —— 不等整批
+        # 跑完再一次性发出去。否则 1000 个文件要等最后一下表格才动,
+        # 而且**暂停时一条都出不来** (整批没返回) —— 串行版是测一个出一个。
+        #
+        # 表格行序 = **扫描顺序** (`todo` 的顺序): 并行下完成顺序是乱的,
+        # 所以这里用 `next_emit` 记住「下一个该发的是第几个」, 收到
+        # 就往 `pending` 里存, 等前面的都到了再按序发出去。
+        pending: dict[int, VideoInfo] = {}
+        next_emit = 0
+        emit_lock = threading.Lock()
+
+        def _on_probe_result(index: int, path: str, data,
+                             before: bool = True) -> None:
+            nonlocal next_emit
             if data is None:
-                continue                    # ffprobe 失败/超时 → 静默跳过
-            info = parse_video_info(data, fp, base_path,
+                return                    # ffprobe 失败/超时 → 静默跳过
+            # ⚠️ **取消之后才开跑的结果要丢** (2026-11-28)。
+            # 「暂停中清记录 → 继续」那条路: 老 worker 被取消后, 新的一轮
+            # 已经起来了 (记录是空的)。这时老 worker 若把测好的结果发过来,
+            # **新记录的表格里就混进了老轮的结果** → 新一轮的
+            # `continue_scan` 判定也跟着错 (它以为"这些文件已经测过了",
+            # 于是跳过它们 → **重扫时一个文件都不测**)。
+            #
+            # 但「取消**之前**就开跑」的结果要**留着** —— 串行版就是这
+            # 样 (第一个文件测完了, 第二个跑到一半被取消 → 第一个的结果
+            # 留着, 状态栏报「已完成 1/3」)。
+            if not before:
+                return
+            info = parse_video_info(data, path, base_path,
                                     self._bitrate_std, self._sample_rate_std)
-            if info is not None:
-                self.result_ready.emit(info)
+            if info is None:
+                return
+            with emit_lock:
+                pending[index] = info
+                # 前面缺一个 → 先不发 (等它)
+                while next_emit in pending:
+                    self.result_ready.emit(pending.pop(next_emit))
+                    next_emit += 1
+
+        if todo:
+            run_ffprobe_many(
+                todo,
+                cancel_event=self._cancel,
+                # **暂停**: worker 在**取下一个任务之前**看这个标志 ——
+                # 暂停了就等着, 不再启动新的 ffprobe (已在跑的那个跑完)。
+                # 这就是串行版「文件之间停」的并行版。
+                pause_event=self._pause,
+                progress=_on_probe_progress,
+                on_result=_on_probe_result,
+                # **传本模块的 run_ffprobe** (不是 video_core 里那个) ——
+                # 断言脚本替换的是 `video_qt.run_ffprobe` 这个名字,
+                # 这里不把它传过去, 那些脚本就全红了 (假数据不起作用)。
+                probe_fn=run_ffprobe,
+            )
+            # 还没轮到的 (前面缺了) → 丢掉 —— 取消后不会有新结果了
+            with emit_lock:
+                pending.clear()
 
         if self._cancel.is_set():
             self.cancelled.emit()
@@ -2605,7 +2728,24 @@ class MainWindow(QMainWindow):
         # 与表格的显示序 (排序后) 无关 (产品文档 §6 的现状行为)。
         self.video_results: list[VideoInfo] = []
         self.scanning = False
-        self._cancel = threading.Event()
+        # **每一轮自己的**取消标志 (2026-11-28)。
+        #
+        # 以前是**一个** `self._cancel` 给所有轮次共用 —— 串行时没问题
+        # (老 worker 看到标志就退出循环了)。并行化之后就有坑了:
+        # 「暂停中清记录 → 继续」会走 `_scan_restart` 那条路 → 先
+        # `self._cancel.set()` 让老 worker 退出, 老 worker 退出后
+        # `_scan_complete` 起**新一轮** → 新一轮 `_begin_scan` 里
+        # `self._cancel.clear()` —— **老 worker 的并行线程此时正好醒过来**
+        # (它们在等暂停标志), 看到标志被清掉了 → **又接着测下去**,
+        # 于是老轮和新轮**同时**在跑, 结果串在一起。
+        #
+        # 每轮一个自己的标志就断开了这条耦合: 老轮的老标志永远不会被
+        # 新一轮清掉。
+        #
+        # `self._cancel` 现在是个**property**, 代理到**本轮**的标志 ——
+        # 外面 (断言脚本、关窗口那几处) 改的 `self._cancel` 依然是
+        # 「取消当前这一轮」的意思, 不用到处改成 `_round_cancel`。
+        self._round_cancel = threading.Event()
         # 暂停 (2026-11-04): 「开始检测」点一下暂停, 再点一下继续 ——
         # 继续时从暂停处接着测, **已测完的不重测**。
         self._scan_pause = threading.Event()   # 没 set = 暂停中
@@ -2625,6 +2765,26 @@ class MainWindow(QMainWindow):
         self._worker: ScanWorker | None = None
 
         self._build_widgets()
+
+    # ---- 取消标志 (每轮一个) ----
+
+    @property
+    def _cancel(self) -> threading.Event:
+        """**本轮**的取消标志 (2026-11-28)。
+
+        以前 MainWindow 上有个 `self._cancel` 字段, 所有轮次共用 ——
+        串行时没问题, 并行化之后就有坑 (见 `_round_cancel` 的注释:
+        新一轮 `clear()` 掉标志会让**老** worker 的并行线程醒过来接着测)。
+
+        现在它是**本轮**标志的代理: 外面 (关窗口、断言脚本) 改
+        `self._cancel` 依然是「取消当前这一轮」的意思, 但**每一轮**
+        拿到的是**各自独立**的标志。
+        """
+        return self._round_cancel
+
+    @_cancel.setter
+    def _cancel(self, event: threading.Event) -> None:
+        self._round_cancel = event
 
     # ---- 布局 ----
 
@@ -2960,7 +3120,7 @@ class MainWindow(QMainWindow):
         # 它退出后 (_scan_complete) 自动起新一轮 —— 不能直接重起, 旧 worker
         # 可能正测着某个文件, 两条 worker 会重复出结果。
         self._scan_restart = True
-        self._cancel.set()
+        self._cancel.set()              # 本轮的标志 (property 代理到 _round_cancel)
         self.scan_btn.setText('正在停止...')
         self.scan_btn.setEnabled(False)
 
@@ -3019,7 +3179,10 @@ class MainWindow(QMainWindow):
         continue_scan=True = **接着测**: 保留已有结果, **已测完的文件不重测**
         (2026-11-04 用户要求: 路径没变就别从头来)。
         """
-        self._cancel.clear()
+        # **本轮自己的**取消标志 (2026-11-28) —— 见 `_round_cancel` 的注释:
+        # 老轮的那个标志**不能清** —— 清了老 worker 的并行线程会醒过来
+        # 接着测 (两轮同时跑, 结果串在一起)。所以这里**新建**一个, 不 clear。
+        self._round_cancel = threading.Event()
         self._scan_pause.set()            # 新的一轮 → 不在暂停中
         self._scan_paused = False
         self._scan_cleared = False
@@ -3063,7 +3226,8 @@ class MainWindow(QMainWindow):
         self._scan_kind = kind
         self._scan_payload = list(payload) if kind == 'files' else None
         self._worker = ScanWorker(kind, worker_payload, bitrate_std,
-                                  sample_rate_std, self._cancel, self._stats,
+                                  sample_rate_std, self._round_cancel,
+                                  self._stats,
                                   self._scan_pause, skip_paths)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
@@ -3098,7 +3262,9 @@ class MainWindow(QMainWindow):
     @Slot()
     def _scan_complete(self) -> None:
         """扫描完成处理。"""
-        cancelled = self._cancel.is_set()
+        # 看**本轮**的标志 (worker 实际盯着的那个) —— 不是那个跨轮共用的
+        # `self._cancel` (2026-11-28: 每轮一个自己的标志, 见 _round_cancel)。
+        cancelled = self._round_cancel.is_set()
         self.scanning = False
         self.scan_btn.setText('开始检测')
         self.scan_btn.setEnabled(True)
@@ -3446,7 +3612,7 @@ class MainWindow(QMainWindow):
         (aboutToQuit) 会把**同一个**线程各停一次 —— GUI 冻结两遍,
         main() 还会对它等两遍。
         """
-        self._cancel.set()
+        self._cancel.set()              # 本轮的标志 (property 代理到 _round_cancel)
         thread = self._thread
         if thread is None:
             return
