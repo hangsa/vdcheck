@@ -66,11 +66,38 @@ ffmpeg 抽帧**必须解到目标帧**才能截图：
 | `amf` (`--enable-amf`) | AMD | ✅ 启用 |
 | `onevpl` (`--enable-libvpl`) | Intel (QSV) | ✅ 启用 |
 | `vaapi` | VA-API | ✅ 启用 |
-| `d3d11va` / `dxva2` | **D3D11（通用）** | ✅ **内部组件**，Windows 构建默认就有 |
+| `d3d11va` / `dxva2` | **D3D11（通用）** | ✅ **FFmpeg configure 里是 `[autodetect]`**（默认开），见下 |
+
+> **已核实的硬证据**（查的是 FFmpeg 官方 `configure` 脚本本身，不是二手资料）：
+>
+> ```
+> --disable-d3d11va    disable Microsoft Direct3D 11 video acceleration code [autodetect]
+> --disable-dxva2      disable Microsoft DirectX 9 video acceleration code [autodetect]
+>
+> HWACCEL_AUTODETECT_LIBRARY_LIST="
+>     amf  audiotoolbox  cuda  cuvid  d3d11va  d3d12va  dxva2
+>     ffnvcodec  libdrm  nvdec  nvenc  vaapi  vdpau  videotoolbox  vulkan
+> "
+>
+> d3d11va_deps="dxva_h ID3D11VideoDecoder ID3D11VideoContext"
+> ```
+>
+> 三条推论：
+> 1. `[autodetect]` = **默认开启**，不需要显式 `--enable-d3d11va`
+> 2. 依赖只有 **Windows SDK 的头文件**（mingw-w64 自带）→ **不需要任何外部库**
+> 3. 运行时只需要 `d3d11.dll` → **Windows 自带**
+>
+> → **BtbN 用 mingw-w64 编译 → d3d11va 必然编进去了 → 不需要为了 GPU 特意换 ffmpeg。**
+>
+> ⚠️ 有个**网上流传的反面说法**（某日文博客称 BtbN 的 Windows 版不支持 D3D11VA）——
+> 那多半说的是 **LGPL 变体**或他们的**自定义 configure**（要显式加
+> `--enable-hwaccel=h264_d3d11va` 之类）。本项目用的是 **GPL 静态版**，
+> 按上面的 `[autodetect]` 规则是默认带的。**以实测为准** —— `build.bat`
+> 现在会直接打印 `-hwaccels` / `-hwdecoders` 的输出，一眼就能看出来。
 
 > gyan.dev 的构建文档也明确列出 `amf cuda cuvid d3d11va d3d12va dxva2 libvpl nvdec nvenc vaapi`
 > 属于「所有 Windows 构建的硬件支持库」。
-> 来源：[gyan.dev/ffmpeg/builds](https://www.gyan.dev/ffmpeg/builds/)、[BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)
+> 来源：[gyan.dev/ffmpeg/builds](https://www.gyan.dev/ffmpeg/builds/)、[BtbN/FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds)、[FFmpeg configure](https://github.com/FFmpeg/FFmpeg/blob/master/configure)
 
 **为什么选 `d3d11va` 当主路径**（而不是 cuda/qsv）：
 - **不需要额外 DLL** —— D3D11 是 Windows 系统自带的（`d3d11.dll`）

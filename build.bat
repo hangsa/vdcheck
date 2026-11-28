@@ -49,6 +49,26 @@ if not exist ffprobe\ffprobe.exe (
     echo     FFmpeg 下载完成
 )
 
+:: ---- 检查打包进去的 ffmpeg 有没有硬件解码 (2026-11-28) ----
+:: 定点截图的「使用 GPU 加速」靠 ffmpeg 的 -hwaccel 实现。d3d11va 在
+:: FFmpeg 的 configure 里是 [autodetect] (默认开), 依赖只有 Windows SDK
+:: 的头文件 —— BtbN 用 mingw-w64 编译, 所以**正常情况下一定带**。
+:: 但这个 ffprobe/ 目录是**下载物**, 可能来自很久以前的构建 —— 所以这里
+:: 实测一下, 有问题当场提示, 免得等到跑起来才发现 GPU 走不通。
+::
+:: ⚠️ 只有「存在但太旧/被换过」的情况才需要删掉 ffprobe\ 重新构建 ——
+::    绝大多数情况不用管这一步。
+echo.
+echo     检查硬件解码支持...
+for /f "tokens=*" %%a in ('ffprobe\ffmpeg.exe -hide_banner -hwaccels 2^>nul') do (
+    echo %%a
+)
+for /f "tokens=*" %%a in ('ffprobe\ffmpeg.exe -hide_banner -hwdecoders 2^>nul') do (
+    echo %%a
+)
+echo     上面若列出 d3d11va 等, 说明「使用 GPU 加速」可用; 空的话只能用 CPU
+echo.
+
 :: 安装依赖
 echo [2/4] 安装依赖...
 pip install PySide6 pyinstaller -q

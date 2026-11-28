@@ -491,6 +491,16 @@ EXTRACT_THUMB_W = 640
 #     不在 BtbN 静态包里 → exe 变大); 滤镜要用 scale_cuda (只吃 cuda 帧),
 #     与其他后端的模板**不能混用**
 #
+# 为什么**打包的 Windows ffmpeg 一定带 d3d11va** (查过 FFmpeg 的 configure):
+#   · configure 里写着 `--disable-d3d11va ... [autodetect]` → **默认开**
+#   · 它在 `HWACCEL_AUTODETECT_LIBRARY_LIST` 里 (d3d11va / dxva2 / cuda /
+#     nvenc / amf / vaapi …) —— 这一串是「**自动探测**启用」的硬件加速
+#   · 它的依赖只有 `dxva_h ID3D11VideoDecoder ID3D11VideoContext`
+#     (Windows SDK 的头文件) —— **不需要任何外部库**
+#   → BtbN 用 mingw-w64 编译 → 这些头文件都有 → **d3d11va 必然编进去了**
+#   (运行时只需要 `d3d11.dll` —— Windows 自带)
+#   → 所以**不需要**为了 GPU 特意去换一个 ffmpeg 版本。
+#
 # ⚠️ **hwaccel 与滤镜必须成对切换** —— scale_cuda 只吃 cuda 帧,
 #    scale 只吃软件帧。混搭会报 "Impossible to convert between the formats"。
 
