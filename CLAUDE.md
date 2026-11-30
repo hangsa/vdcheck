@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **视频码率检查器** (Video Bitrate Checker) — a Chinese-language PySide6 desktop app that scans a directory of video files (or files dropped onto the window), calls `ffprobe` on each, and flags which files meet a user-configured bitrate threshold (default 30000 kbps) **and** sample-rate threshold (default 48 kHz). Users can then move all passing — or all scanned — files to a destination folder. A secondary "定点截图" (fixed-timestamp screenshot) dialog extracts frames at chosen timestamps for eyeball comparison.
 
-The GUI was Tkinter (v3.3) until v4.0 replaced it with PySide6 / `QTableView`. That rewrite lived on the `refactor/qtableview` branch and was fast-forward-merged into `main` (branch deleted) — **`main` is the PySide6 line, currently v4.4** (v4.0 = the Qt rewrite, v4.1 = 定点截图的「查看已有截图」, v4.2 = 「下载海报」, v4.3 = 定点截图的「删除时间点」与「逆时间点」, v4.4 = 定点截图的「清除截图」). The behavioral spec lives in `docs/产品文档.md` and is framework-agnostic — it is the acceptance baseline.
+The GUI was Tkinter (v3.3) until v4.0 replaced it with PySide6 / `QTableView`. That rewrite lived on the `refactor/qtableview` branch and was fast-forward-merged into `main` (branch deleted) — **`main` is the PySide6 line, currently v4.5** (v4.0 = the Qt rewrite, v4.1 = 定点截图的「查看已有截图」, v4.2 = 「下载海报」, v4.3 = 定点截图的「删除时间点」与「逆时间点」, v4.4 = 定点截图的「清除截图」, v4.5 = 定点截图的「使用 GPU」+ 两条路并行 + 「下载海报」入口隐藏 + 按钮右移 100px). The behavioral spec lives in `docs/产品文档.md` and is framework-agnostic — it is the acceptance baseline.
 
 ## Running
 
@@ -50,12 +50,12 @@ The pure functions in `video_core.py` (`parse_video_info`, `parse_threshold`, `f
 
 ## Architecture
 
-Three modules, ~5.5k lines total:
+Three modules, ~5.7k lines total:
 
 | File | Role |
 |---|---|
-| `video_core.py` (1606) | Pure logic. **No Qt, no Tk.** |
-| `video_qt.py` (3925) | The whole Qt GUI: models, main window, snapshot dialog, poster dialog, zoom window. |
+| `video_core.py` (1707) | Pure logic. **No Qt, no Tk.** |
+| `video_qt.py` (4002) | The whole Qt GUI: models, main window, snapshot dialog, poster dialog, zoom window. |
 | `video_checker.py` (39) | Entry point + re-exports of `video_core` names. **CRLF line endings.** |
 
 **Video analysis** (`video_core.py`, pure functions, testable in isolation):
@@ -172,7 +172,7 @@ The 浏览 button picks a **parent** folder and appends the fixed subfolder (`F\
 - **`extract_frame` stays backward compatible**: `backend` is an optional keyword; the existing three-argument call is unchanged. The worker calls it **without** the `backend` keyword on the CPU path — the assertion scripts replace `video_qt.extract_frame` with three-argument fakes, and an extra `backend=None` would raise `TypeError` and silently extract **nothing**.
 - **Consecutive GPU failures turn the GPU off** (`_GPU_FAIL_THRESHOLD = 3`): if the GPU path fails three times in a row, the rest of the round goes to the CPU — otherwise every remaining file pays a ~90 ms failed attempt. The worker reports the backend actually used back to the GUI via a `('backend', …)` message.
 - **Parallel width depends on the backend**: `SNAPSHOT_PARALLEL` (CPU, up to 4) vs `SNAPSHOT_PARALLEL_GPU` (**2**, user decision) — GPU decoder instances are limited (NVDEC sessions) and the bottleneck has moved off the CPU.
-- **UI**: a 「使用 GPU 加速」 checkbox on the snapshot dialog's top row, **checked by default**. The status line shows `[GPU]` or `[CPU]` so the user can see which path actually ran.
+- **UI**: a 「使用 GPU」 checkbox on the snapshot dialog's top row (**checked by default**; the label was 「使用 GPU 加速」 until 2026-11-30 — 「加速」 was dropped because the GPU is not always faster, see above). The status line shows `[GPU]` or `[CPU]` so the user can see which path actually ran.
 
 > ⚠️ **The GPU path is NOT verified on macOS.** This machine's ffmpeg lists only `videotoolbox` / `vulkan` in `-hwaccels` — **no `d3d11va`** (that is a Windows backend) — so the GPU path always fails here and falls back to the CPU. What the assertion script covers on macOS is the *logic* (probing, backend table, argument assembly, **fallback**, checkbox, parallel width, consecutive-failure switch-off). **Real GPU execution, pixel-for-pixel equality with the CPU path, and the actual speed-up must be verified on Windows** — see the checklist below.
 
@@ -225,5 +225,5 @@ The 浏览 button picks a **parent** folder and appends the fixed subfolder (`F\
 - The `scanning` flag + button state prevent re-entrant scans; drag-drop is also blocked while scanning (an info dialog is shown and the drop ignored)
 - Container format: prefer the `format_name` token matching the file extension (e.g. an `.mp4` file with `format_name='mov,mp4,...'` resolves to `'mp4'`); fall back to the first token, then the extension, then `'N/A'`
 - `DEFAULT_BITRATE_KBPS = 30000`, `DEFAULT_SAMPLE_RATE_KHZ = 48` — both editable from the UI; values are parsed with `parse_threshold()` and must be positive and finite
-- Window: `1440x700`, `minsize(1000, 500)`, title `"视频检测v4.4"` (1440 = the sum of column widths 1347px fits without a horizontal scrollbar; a 1366px laptop screen does not fit the window — deliberate trade-off)
+- Window: `1440x700`, `minsize(1000, 500)`, title `"视频检测v4.5"` (1440 = the sum of column widths 1347px fits without a horizontal scrollbar; a 1366px laptop screen does not fit the window — deliberate trade-off)
 - `video_checker.py` uses **CRLF** line endings. Never rewrite it with a plain-LF write — use the Edit tool for precise replacements, and verify with `python3 -c "d=open('video_checker.py','rb').read(); c=d.count(b'\r\n'); print('bare LF:', d.count(b'\n')-c)"` (must be `0`).

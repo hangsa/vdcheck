@@ -1284,13 +1284,17 @@ class SnapshotDialog(QDialog):
         browse_btn = QPushButton('浏览')
         browse_btn.clicked.connect(self._browse_output_dir)
         row1.addWidget(browse_btn)
-        # 「使用 GPU 加速」(2026-11-28 用户拍板): 默认勾 —— 能用就用
-        # (探测不到自动走 CPU, 用户无感)。取消勾 = 强制 CPU
+        # 「使用 GPU」(2026-11-28 用户拍板, 2026-11-30 改文案): 默认勾 ——
+        # 能用就用 (探测不到自动走 CPU, 用户无感)。取消勾 = 强制 CPU
         # (省电 / 显卡占用高 / 排查问题时用)。
-        self.gpu_check = QCheckBox('使用 GPU 加速')
+        #
+        # ⚠️ 文案是「使用 GPU」(**不带「加速」**) —— 2026-11-30 用户要求改的。
+        #    顺带说一句: 「加速」这个词本来也不准确 —— GPU 有时反而**更慢**
+        #    (见 CLAUDE.md 的「GPU 硬件解码」一节: 硬件解码器不会跳帧)。
+        self.gpu_check = QCheckBox('使用 GPU')
         self.gpu_check.setChecked(True)
         self.gpu_check.setToolTip(
-            '用显卡硬解抽帧 (更快)。不支持时自动回退到 CPU。')
+            '用显卡硬解抽帧。不支持时自动回退到 CPU。')
         row1.addWidget(self.gpu_check)
         # 「查看已有截图」在「开始截图」左边 —— 两个按钮职责分明:
         # 后者抽帧 (覆盖旧文件), 前者**只读**, 把上次截的图翻出来看。
@@ -2908,9 +2912,11 @@ class MainWindow(QMainWindow):
         # 版本号: v4.0 抬的 (GUI 层从 Tkinter 换成 PySide6); v4.1 抬的
         # (定点截图新增「查看已有截图」); v4.2 抬的 (新增「下载海报」);
         # v4.3 抬的 (定点截图新增「删除时间点」与「逆时间点」);
-        # v4.4 抬的 (定点截图新增「清除截图」)。
+        # v4.4 抬的 (定点截图新增「清除截图」);
+        # v4.5 抬的 (2026-11-30: 定点截图新增「使用 GPU」+ 两条路都改成并行
+        # + 「下载海报」入口隐藏 + 「清除记录」「定点截图」右移 100px)。
         # 改这里要同时改产品文档 §4.1 与 CHANGELOG 的对应条目。
-        self.setWindowTitle('视频检测v4.4')
+        self.setWindowTitle('视频检测v4.5')
         # 1440 而不是 1280: 列宽总和 1347px (45 序号 + 1302 数据列), 1280 的窗口装不下
         # → 主表格会出现横向滚动条。1440 装得下 (可用 ~1428px, 余量 81px)。
         # 代价: 1366px 宽的笔记本屏幕放不下 (用户 2026-10-29 知情选定)。

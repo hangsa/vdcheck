@@ -366,16 +366,17 @@ def test_gpu_parallel_count():
 # ---- 界面 ----
 
 def test_gpu_checkbox():
-    section('界面: 「使用 GPU 加速」勾选框')
+    section('界面: 「使用 GPU」勾选框')
     win = video_qt.MainWindow()
     out = mkdtemp()
     try:
         dlg = video_qt.SnapshotDialog(win, [make_info('a.mp4')], out)
-        check('有「使用 GPU 加速」勾选框', hasattr(dlg, 'gpu_check'))
+        check('有「使用 GPU」勾选框', hasattr(dlg, 'gpu_check'))
         check('**默认勾选**', dlg.gpu_check.isChecked(),
               f"got={dlg.gpu_check.isChecked()}")
-        check('文案是「使用 GPU 加速」',
-              dlg.gpu_check.text() == '使用 GPU 加速',
+        # 2026-11-30 用户要求: 文案改成「使用 GPU」(原为「使用 GPU 加速」)
+        check('文案是「使用 GPU」',
+              dlg.gpu_check.text() == '使用 GPU',
               f"got={dlg.gpu_check.text()!r}")
         dlg.close()
     finally:
