@@ -290,6 +290,11 @@ def test_worker_gpu_fail_switches_to_cpu():
     fake_backend = video_core.HwBackend(
         'd3d11va', 'd3d11va', 'd3d11', 'hwdownload,format=nv12')
     real = video_qt.extract_frame
+    # ⚠️ **基准测试也要能换掉** (2026-11-30) —— worker 现在会先实测
+    # 「GPU 划不划算」。这里让基准说「GPU 划算」, 好让这个测试聚焦在
+    # 「连续失败 → 关 GPU」这条逻辑上。
+    real_bench = video_core.benchmark_extract_strategies
+    video_core.benchmark_extract_strategies = lambda p, s: (True, 0.01)
     video_qt.extract_frame = failing_extract
     try:
         import queue as _queue
@@ -316,6 +321,7 @@ def test_worker_gpu_fail_switches_to_cpu():
               any(b is fake_backend for b in calls), f"got={calls}")
     finally:
         video_qt.extract_frame = real
+        video_core.benchmark_extract_strategies = real_bench
 
 
 def test_worker_cpu_path_no_backend_kwarg():
@@ -592,6 +598,80 @@ def test_probe_returns_empty_on_unknown_option() -> None:
           f"got={out!r}")
 
 
+def test_benchmark_picks_the_faster_strategy() -> None:
+    """实测「GPU 划不划算」→ 不划算就走 CPU (2026-11-30)。
+
+    用户实测: RTX 3060 上 GPU 反而**更慢**。根因不是 GPU 不行, 而是
+    抽**一帧**的成本大头是**定位** —— 硬件解码器在 seek 上要**反复重置**,
+    而 CPU 解码器可以直接跳到关键帧再丢帧。
+
+    实测数据 (4K 长 GOP, macOS videotoolbox 当替身):
+        目标位置 | CPU   | GPU
+        ---------|-------|------
+        文件开头 | 0.07s | 0.23s   ← GPU 慢 3×
+        20 秒处  | 0.48s | 2.93s   ← GPU 慢 6×
+
+    → **不能假设 GPU 更快**, 要**实测**。
+    """
+    check('video_core 有 benchmark_extract_strategies',
+          hasattr(video_core, 'benchmark_extract_strategies'),
+          '缺这个 → 还是靠猜, 用户那种机器上会更慢')
+
+    # 造一个「GPU 慢很多」的假环境
+    def fake_run_extract(path, seconds, out_path, backend):
+        if backend is None:
+            time.sleep(0.02)      # CPU 快
+        else:
+            time.sleep(0.30)      # GPU 慢 15 倍
+        return True
+
+    real = video_core._run_extract
+    real_detect = video_core.detect_hw_backends
+    video_core._run_extract = fake_run_extract
+    video_core.detect_hw_backends = lambda: (video_core.HW_BACKENDS[0],)
+    try:
+        faster, gpu_time = video_core.benchmark_extract_strategies(
+            'x.mp4', 5.0)
+    finally:
+        video_core._run_extract = real
+        video_core.detect_hw_backends = real_detect
+
+    check('GPU 明显更慢 → 判定为「不划算」', faster is False,
+          f"got faster={faster}")
+    check('返回了 GPU 的耗时', gpu_time > 0, f"got={gpu_time}")
+
+
+def test_benchmark_gpu_failure_counts_as_cpu() -> None:
+    """GPU 那次跑不通 → 当作「CPU 快」(GPU 本来就没优势)。"""
+    def fake_run_extract(path, seconds, out_path, backend):
+        if backend is not None:
+            return False       # GPU 失败
+        return True
+
+    real = video_core._run_extract
+    real_detect = video_core.detect_hw_backends
+    video_core._run_extract = fake_run_extract
+    video_core.detect_hw_backends = lambda: (video_core.HW_BACKENDS[0],)
+    try:
+        faster, _ = video_core.benchmark_extract_strategies('x.mp4', 5.0)
+    finally:
+        video_core._run_extract = real
+        video_core.detect_hw_backends = real_detect
+
+    check('GPU 跑不通 → 判定为「不划算」', faster is False,
+          f'got faster={faster}')
+
+
+def test_worker_benchmarks_once_per_file() -> None:
+    """worker 每个文件只测**一次** (不是每格都测)。"""
+    import inspect as _inspect
+    src = _inspect.getsource(video_qt._snapshot_worker)
+    check('worker 调用了基准测试', 'benchmark_extract_strategies' in src,
+          '缺这个 → 不会自动避开「GPU 反而更慢」的文件')
+    check('worker 记了「已测过」的文件', "'measured'" in src,
+          '缺这个 → 每个格子都测一遍, 白白慢一倍')
+
+
 def main() -> int:
     orig_warning = QMessageBox.warning
     orig_critical = QMessageBox.critical
@@ -622,6 +702,9 @@ def main() -> int:
         test_gpu_error_message_order()
         test_detect_does_not_use_bogus_hwdecoders()
         test_probe_returns_empty_on_unknown_option()
+        test_benchmark_picks_the_faster_strategy()
+        test_benchmark_gpu_failure_counts_as_cpu()
+        test_worker_benchmarks_once_per_file()
     finally:
         QMessageBox.warning = orig_warning
         QMessageBox.critical = orig_critical

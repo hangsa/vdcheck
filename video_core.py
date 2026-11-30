@@ -661,6 +661,13 @@ def extract_frame(
        (或者 CPU 成功 → 根本没错误)。用户看到界面显示 [CPU] 却不知道为什么,
        就是因为**真正的原因被 CPU 的成功覆盖掉了**。
        `LAST_GPU_ERROR` 专门留 GPU 那次的失败详情 —— 它才是要查的东西。
+
+    ⚠️⚠️ **GPU 不一定比 CPU 快** (2026-11-30, 用户实测: RTX 3060 + i5-12490F
+       上 GPU 反而**更慢**)。原因见 `_run_extract` 的注释: 抽**一帧**这件事,
+       成本的大头是**定位**而不是解码, 而硬件解码器在 seek 上**更慢**。
+       → 真正该走 GPU 的是「**解码是瓶颈**」的场景 (长 GOP / 4K / 高码率),
+       而且时间点**越靠后**越吃亏。`benchmark_extract_strategies()` 就是在
+       开工前**实测**一下哪种快, 而不是靠猜。
     """
     if backend is not None:
         global LAST_GPU_ERROR
@@ -672,6 +679,67 @@ def extract_frame(
         # 回退 CPU (文件可能不支持这种硬解)
         return _run_extract(input_path, seconds, output_path, None)
     return _run_extract(input_path, seconds, output_path, None)
+
+
+def benchmark_extract_strategies(
+    input_path: str,
+    seconds: float,
+) -> tuple[bool, float]:
+    """实测: 这个文件用 GPU 抽这一帧, 比用 CPU **快**吗?
+
+    返回 `(gpu_is_faster, gpu_seconds)`。GPU 更快 → True。
+
+    **为什么要实测而不是拍脑袋** (2026-11-30): 用户在 RTX 3060 + i5-12490F
+    上发现 GPU 反而**更慢**。实测拆解下来 (macOS videotoolbox 当替身, 4K 长 GOP):
+
+        | 目标位置 | CPU   | GPU   |
+        |----------|-------|-------|
+        | 文件开头 | 0.07s | 0.23s |  ← GPU 慢 3×
+        | 20 秒处  | 0.48s | 2.93s |  ← GPU 慢 6×
+
+    **GPU 慢的根源是 seek, 不是解码**: 硬件解码器在跳到目标位置时要
+    **反复重置** (每个 GOP 都可能重来一遍), 而 CPU 解码器可以直接跳到
+    关键帧再丢掉中间的帧。而抽**一帧**这个场景, 成本大头恰恰是定位。
+
+    → GPU 真正占优的场景是「**解码是瓶颈**」: 长 GOP / 4K / 高码率,
+      而且时间点靠前。别的场景 CPU 反而更快。
+
+    这个函数**真的跑一遍**两种策略再比 —— 每种只花几十~几百毫秒,
+    换来整轮抽帧走对路, 划算。
+
+    ⚠️ GPU 那次失败 → **当 CPU 快** (返回 False) —— 反正它也跑不通。
+    """
+    import os as _os
+    import tempfile as _tempfile
+    import time as _time
+
+    # ⚠️ **测到临时文件, 不动 output_path** —— 测完之后真正抽帧还会写一遍
+    #    output_path。用临时文件是怕「GPU 那次失败留下半个文件」。
+    #    (CPU 那次成功的结果也可以留着用, 但为了简单两种都写临时文件。)
+    tmpdir = _tempfile.mkdtemp(prefix='vdcheck_bench_')
+    cpu_out = _os.path.join(tmpdir, 'cpu.png')
+    gpu_out = _os.path.join(tmpdir, 'gpu.png')
+    try:
+        # 先测 CPU (它一定跑得通 —— 现有行为, 没有它就抽不出帧)
+        t0 = _time.monotonic()
+        cpu_ok = _run_extract(input_path, seconds, cpu_out, None)
+        cpu_time = _time.monotonic() - t0
+        if not cpu_ok:
+            return False, 0.0
+
+        backend = detect_hw_backends()
+        if not backend:
+            return False, 0.0
+        t0 = _time.monotonic()
+        gpu_ok = _run_extract(input_path, seconds, gpu_out, backend[0])
+        gpu_time = _time.monotonic() - t0
+        if not gpu_ok:
+            return False, 0.0
+    finally:
+        import shutil as _shutil
+        _shutil.rmtree(tmpdir, ignore_errors=True)
+    # 快 10% 以上才值得切换 (否则差异在噪声范围内, 不折腾)
+    return gpu_time < cpu_time * 0.9, gpu_time
 
 
 def _run_extract(

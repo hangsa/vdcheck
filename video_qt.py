@@ -939,6 +939,13 @@ def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
     state['gpu_fails'] = 0
     # 当前实际用的后端 (None = 已切到 CPU) —— 报告给主线程显示
     state['backend'] = backend
+    # **已经测过「GPU 划不划算」的视频** (2026-11-30) —— 一个文件测一次
+    state['measured'] = set()
+    # **测完了** (measured 里是「已被认领」, bench_done 里是「已出结果」)
+    # 两条线程同时撞上同一个文件时, 后来的那条要**等**前面的测完
+    state['bench_done'] = set()
+    # **实测下来 GPU 反而更慢的视频** → 这些文件走 CPU
+    state['cpu_files'] = set()
 
     def _next_task():
         try:
@@ -995,6 +1002,49 @@ def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
         # 用哪个后端抽这一格 —— **在锁里读** (另一条线程可能刚把 GPU 关掉)
         with lock:
             use_backend = state['backend']
+            # **这个视频测过了没有?** (2026-11-30)
+            path = info.full_path
+            need_bench = False
+            if path in state['measured']:
+                measured = True
+            else:
+                # 占位 → 这一格负责测 (别人看到它在 measured 里就**等**)
+                state['measured'].add(path)
+                measured = False
+                need_bench = True
+        if use_backend is not None and not measured:
+            # ⚠️ **实测这个文件用 GPU 快不快** (2026-11-30)
+            #
+            # 为什么: 用户实测 RTX 3060 上 GPU 反而**更慢** —— 抽**一帧**
+            # 的成本大头是**定位**而不是解码, 而硬件解码器在 seek 上
+            # **更慢** (要反复重置)。所以「GPU 一定更快」是**错的**。
+            #
+            # 测一次的成本: 两种策略各跑一遍 (~0.1~3s), 换来这个文件
+            # 剩下的所有格子都走**快的那条**。同一个文件的各个时间点
+            # 特性相同 → 测一次就够, 不必每格都测。
+            if need_bench:
+                # ⚠️ 用 `video_core.benchmark_extract_strategies` 而不是
+                #    直接调 `_run_extract` —— 断言脚本把 `extract_frame`
+                #    换成了假函数, 基准测试也要能**被换掉**。
+                faster, _ = video_core.benchmark_extract_strategies(
+                    path, seconds)
+                with lock:
+                    if not faster:
+                        # GPU 不划算 → 这个文件走 CPU
+                        state['cpu_files'].add(path)
+                    state['bench_done'].add(path)
+            else:
+                # 别人正在测这个文件 → **等它测完** (最多等 60s)
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline:
+                    with lock:
+                        if path in state['bench_done']:
+                            break
+                    time.sleep(0.05)
+            with lock:
+                use_backend = state['backend']
+                if path in state['cpu_files']:
+                    use_backend = None
         if use_backend is None:
             # 纯 CPU → **不传 backend 参数**。
             #
