@@ -598,12 +598,26 @@ def detect_hw_backends() -> tuple[HwBackend, ...]:
     **只在 win32 上探测** —— 其他平台的 GPU 后端不在本项目的目标范围里
     (打包目标是 Windows), 探测了也没用。
 
-    探测两个东西:
-    1. `ffmpeg -hwaccels` —— 这个 ffmpeg **编译进了**哪些硬件加速接口
-    2. `ffmpeg -hwdecoders` —— 有哪些硬件解码器
-       ⚠️ 实测 (2026-11-28): macOS 的 homebrew ffmpeg 的 `-hwaccels` 列出
-       `videotoolbox`, 但 `-hwdecoders` 是**空的** → 说明硬解 wrapper
-       没编进来 → 这时**不能**报「支持」, 否则每个文件都要白失败一次。
+    探测 `ffmpeg -hwaccels` —— 这个 ffmpeg **编译进了**哪些硬件加速接口。
+
+    ⚠️⚠️ **不要用 `-hwdecoders`** (2026-11-30, 用户报告「探测到 d3d11va
+    但状态行是 [CPU], 而且没有弹窗」):
+      · **`-hwdecoders` 这个选项在 FFmpeg 里根本不存在** —— 查 FFmpeg 源码
+        `fftools/ffmpeg_opt.c`: 有 `hwaccels` (`show_hwaccels`), **没有**
+        `hwdecoders`。
+      · 所以 ffmpeg 会打印 `Unrecognized option 'hwdecoders'` 并且
+        **返回码非 0** → 之前的探测逻辑「返回码非 0 → 当成不支持」→
+        **`detect_hw_backends()` 直接返回空元组** → 界面显示 [CPU],
+        **而且 GPU 根本没被试过** → 也就**没有失败原因、没有弹窗**。
+      · 这正是「构建时列出了 d3d11va, 跑起来却是 CPU」的真凶 ——
+        **探测和构建时看的是两回事**: build.bat 打印的是 `-hwaccels`
+        (存在), 而运行时探测额外查了一个**不存在的** `-hwdecoders`。
+
+    只靠 `-hwaccels` 够不够? 够: 它列出的是**已编译进去的**硬件加速接口,
+    而 `d3d11va` 出现在里面就意味着这个 ffmpeg **有** d3d11va 的解码器
+    (FFmpeg 的 configure 里 `h264_d3d11va_hwaccel_deps="d3d11va"` ——
+    解码器跟 hwcontext 一起编, 不会只有接口没有解码器)。
+    万一某个文件硬件解不了, 那由**逐文件回退 CPU** 兜着 (本来就实现了)。
 
     结果**缓存** (@lru_cache) —— 探测是 subprocess 调用, 不能每个文件跑一次。
     """
@@ -611,10 +625,6 @@ def detect_hw_backends() -> tuple[HwBackend, ...]:
         return ()
     hwaccels = _probe_ffmpeg_support('-hwaccels')
     if not hwaccels:
-        return ()
-    hwdecoders = _probe_ffmpeg_support('-hwdecoders')
-    if not hwdecoders:
-        # 这个 ffmpeg 没有硬件解码器 (或没编进来) → 纯 CPU
         return ()
     out: list[HwBackend] = []
     for backend in HW_BACKENDS:

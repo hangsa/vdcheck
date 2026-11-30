@@ -10,7 +10,7 @@
 | 项 | 结论 |
 |---|---|
 | **P2 主路径选哪个** | **`d3d11va`**（Windows 原生 D3D11）—— 不需要额外 DLL，NVIDIA/AMD/Intel 都能用。<br>**与 CUDA 的效率差别：见 §2.4**（结论：差距**很小**，且 d3d11va 覆盖面更广） |
-| **能不能在 macOS 上验证** | **不能**。本机 ffmpeg 的 `-hwdecoders` 是**空的** → GPU 路径在本机**永远回退到 CPU**。<br>→ **GPU 路径的验证必须在 Windows 上做**（这是本计划最大的风险点，见 §5） |
+| **能不能在 macOS 上验证** | **不能**。本机 ffmpeg 的 `-hwaccels` 只列出 `videotoolbox` / `vulkan`，**没有 d3d11va**（那是 Windows 后端）→ GPU 路径在本机**永远回退到 CPU**。<br>→ **GPU 路径的验证必须在 Windows 上做**（这是本计划最大的风险点，见 §5） |
 | **必须逐文件回退吗** | **必须**。实测：不支持的文件走 GPU 路径会**直接失败、无输出**（不是变慢） |
 | **并行度自适应怎么做** | 不做「运行时动态调参」—— 那种做法难测、难复现。改成**静态但按后端算**：GPU 模式下路数**上限 2**（已定），CPU 模式下按核数算 |
 | **用户可见的开关** | **加「使用 GPU 加速」勾选框，默认勾选**（已定） |
@@ -93,7 +93,11 @@ ffmpeg 抽帧**必须解到目标帧**才能截图：
 > 那多半说的是 **LGPL 变体**或他们的**自定义 configure**（要显式加
 > `--enable-hwaccel=h264_d3d11va` 之类）。本项目用的是 **GPL 静态版**，
 > 按上面的 `[autodetect]` 规则是默认带的。**以实测为准** —— `build.bat`
-> 现在会直接打印 `-hwaccels` / `-hwdecoders` 的输出，一眼就能看出来。
+> 现在会直接打印 `-hwaccels` 的输出，一眼就能看出来。
+>
+> ⚠️ **注意: 只有 `-hwaccels` 是真选项** —— `-hwdecoders` 在 FFmpeg 里**不存在**
+> (源码 `fftools/ffmpeg_opt.c` 里只有 `hwaccels`)。查它只会得到
+> `Unrecognized option` + 非 0 返回码。
 
 > gyan.dev 的构建文档也明确列出 `amf cuda cuvid d3d11va d3d12va dxva2 libvpl nvdec nvenc vaapi`
 > 属于「所有 Windows 构建的硬件支持库」。
@@ -143,9 +147,18 @@ $ ffmpeg -hwaccel videotoolbox -hwaccel_output_format videotoolbox_vld -i 444p.m
 
 ```
 $ ffmpeg -hide_banner -hwaccels        # → Hardware acceleration methods: d3d11va, ...
-$ ffmpeg -hide_banner -hwdecoders      # → 列出可用的硬件解码器
 ```
-本机 `-hwdecoders` 输出为**空** → 这是「该 ffmpeg 没编硬件解码器」的可靠信号。
+
+⚠️⚠️ **只能用 `-hwaccels`** (2026-11-30 实测踩出来的坑) —— **`-hwdecoders`
+这个选项在 FFmpeg 里根本不存在**: 查 FFmpeg 源码 `fftools/ffmpeg_opt.c`,
+只有 `hwaccels` (`show_hwaccels`), **没有** `hwdecoders`。查它会得到
+`Unrecognized option 'hwdecoders'` + **非 0 返回码** → 探测按「不支持」处理
+→ 永远走 CPU，而且**因为 GPU 压根没被试过，连失败原因都没有**。
+
+只靠 `-hwaccels` 够不够? 够 —— 它列的是**已编译进去的**硬件加速接口,
+`d3d11va` 在里面就说明这个 ffmpeg 有它的解码器 (configure 里
+`h264_d3d11va_hwaccel_deps="d3d11va"`, 解码器跟 hwcontext 一起编)。
+万一某个文件硬件解不了, 由**逐文件回退 CPU** 兜着。
 
 ### 2.4 `d3d11va` vs `cuda`：效率差多少？—— **差得很小**
 
@@ -302,7 +315,7 @@ video_core.py
 
 1. `HwBackend` dataclass：`name` / `hwaccel` / `output_format` / `vf_template`
 2. `detect_hw_backends()` → `list[HwBackend]`
-   - 跑 `ffmpeg -hide_banner -hwaccels` + `-hwdecoders`
+   - 跑 `ffmpeg -hide_banner -hwaccels` (**只有这个** —— `-hwdecoders` 不存在)
    - **只在 win32 上探测**（其他平台没有意义）
    - `@lru_cache(maxsize=1)` 缓存
    - 探测**失败要静默**（返回空列表 = 纯 CPU）

@@ -4,8 +4,9 @@
     定点截图改成可以用 **GPU 硬件解码**抽帧 (主后端 d3d11va),
     界面上加「使用 GPU 加速」勾选框 (默认勾), 并按后端调整并行路数。
 
-⚠️ **本脚本在 macOS 上跑** —— 本机 ffmpeg 的 `-hwdecoders` 是**空的**
-   (没编硬件解码器), 所以**真 GPU 路径在这台机器上必然失败**。
+⚠️ **本脚本在 macOS 上跑** —— 本机 ffmpeg 的 `-hwaccels` 只列出
+   `videotoolbox` / `vulkan`, **没有 d3d11va** (那是 Windows 的后端),
+   所以**真 GPU 路径在这台机器上必然失败**。
    → 这里测的是**逻辑**: 探测、后端表、参数拼装、**失败回退**、
      勾选框、并行路数、连续失败自动切 CPU。
    → **真 GPU 跑通 / 像素级一致 / 实际加速比 → 必须在 Windows 上验**
@@ -558,6 +559,39 @@ def test_gpu_error_message_order() -> None:
           f'gpu_error@{i_gpuerr} done@{i_done}')
 
 
+def test_detect_does_not_use_bogus_hwdecoders() -> None:
+    """探测**不能**查 `-hwdecoders` (2026-11-30 修的真凶)。
+
+    `-hwdecoders` 这个选项**在 FFmpeg 里根本不存在** —— 查源码
+    `fftools/ffmpeg_opt.c`: 有 `hwaccels` (show_hwaccels), **没有**
+    `hwdecoders`。所以 ffmpeg 打印 "Unrecognized option 'hwdecoders'"
+    并且**返回码非 0** → 之前的探测逻辑「返回码非 0 → 不支持」→
+    **`detect_hw_backends()` 返回空元组** → 界面显示 [CPU],
+    **而且 GPU 根本没被试过** → 没有失败原因、没有弹窗。
+
+    用户报告的现象正是「构建时列出了 d3d11va, 跑起来却是 CPU, 也没弹窗」。
+    """
+    import inspect as _inspect
+    src = _inspect.getsource(video_core.detect_hw_backends)
+    # 只看**代码** (去掉 docstring) —— docstring 里可以**提到**这个选项
+    # (就是在警告别用它), 但**代码里不能调用**它。
+    code = src.split('"""')[-1] if src.count('"""') >= 2 else src
+    check('detect_hw_backends 的**代码**里没有探测 -hwdecoders',
+          '-hwdecoders' not in code,
+          '这个选项在 FFmpeg 里不存在 → 探测永远失败 → 永远走 CPU')
+    check('detect_hw_backends 查的是 -hwaccels',
+          '-hwaccels' in src,
+          '缺了它就没有任何可用信息')
+
+
+def test_probe_returns_empty_on_unknown_option() -> None:
+    """探测一个**不存在的选项**时, 必须返回空串 (而不是错误文本)。"""
+    out = video_core._probe_ffmpeg_support('-hwdecoders')
+    check('探测不存在的选项 → 返回空串',
+          out == '' or 'Unrecognized' not in out,
+          f"got={out!r}")
+
+
 def main() -> int:
     orig_warning = QMessageBox.warning
     orig_critical = QMessageBox.critical
@@ -586,6 +620,8 @@ def main() -> int:
         test_gpu_error_is_reported()
         test_worker_reports_gpu_error()
         test_gpu_error_message_order()
+        test_detect_does_not_use_bogus_hwdecoders()
+        test_probe_returns_empty_on_unknown_option()
     finally:
         QMessageBox.warning = orig_warning
         QMessageBox.critical = orig_critical

@@ -56,6 +56,10 @@ if not exist ffprobe\ffprobe.exe (
 :: 但这个 ffprobe/ 目录是**下载物**, 可能来自很久以前的构建 —— 所以这里
 :: 实测一下, 有问题当场提示, 免得等到跑起来才发现 GPU 走不通。
 ::
+:: ⚠️ **只查 -hwaccels, 不要查 -hwdecoders** —— 后者这个选项在 FFmpeg 里
+::    **根本不存在** (源码 fftools/ffmpeg_opt.c 里只有 hwaccels),
+::    查它只会得到一句 "Unrecognized option"。
+::
 :: ⚠️ 只有「存在但太旧/被换过」的情况才需要删掉 ffprobe\ 重新构建 ——
 ::    绝大多数情况不用管这一步。
 echo.
@@ -63,10 +67,7 @@ echo     检查硬件解码支持...
 for /f "tokens=*" %%a in ('ffprobe\ffmpeg.exe -hide_banner -hwaccels 2^>nul') do (
     echo %%a
 )
-for /f "tokens=*" %%a in ('ffprobe\ffmpeg.exe -hide_banner -hwdecoders 2^>nul') do (
-    echo %%a
-)
-echo     上面若列出 d3d11va 等, 说明「使用 GPU 加速」可用; 空的话只能用 CPU
+echo     上面若列出 d3d11va 等, 说明「使用 GPU 加速」可用
 echo.
 
 :: 安装依赖

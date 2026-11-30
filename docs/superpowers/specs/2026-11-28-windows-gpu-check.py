@@ -69,21 +69,16 @@ def main() -> int:
     # ---- 1. 探测 ----
     section('1. 硬件解码能力探测')
     hwaccels = video_core._probe_ffmpeg_support('-hwaccels')
-    hwdecoders = video_core._probe_ffmpeg_support('-hwdecoders')
     print(f"  -hwaccels 输出:\n{hwaccels.strip()}\n")
-    print(f"  -hwdecoders 输出:\n{hwdecoders.strip()}\n")
 
     check('ffmpeg 存在且能跑', os.path.exists(ffmpeg), f"path={ffmpeg}")
     check('-hwaccels 列出 d3d11va', 'd3d11va' in hwaccels,
           f"got={hwaccels.strip()!r}")
-    check('-hwdecoders **非空** (有硬件解码器)',
-          bool(hwdecoders.strip()),
-          '空 → 这个 ffmpeg 没编硬解 (BtbN 静态版应该有)')
 
     backends = video_core.detect_hw_backends()
     print(f"  detect_hw_backends() → {backends}")
     check('探测到至少一个后端', len(backends) > 0,
-          '空 → 探测逻辑或 ffmpeg 有问题')
+          '空 → 探测逻辑或 ffmpeg 有问题 (GPU 根本没被试过)')
 
     # ---- 2. 造测试素材 ----
     section('2. 造测试素材')
