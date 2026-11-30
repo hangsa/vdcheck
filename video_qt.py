@@ -3053,11 +3053,13 @@ class MainWindow(QMainWindow):
         self.poster_btn.clicked.connect(self._on_poster_btn_click)
         self.poster_btn.hide()  # 用户要求隐藏该入口（代码暂留）
         row2.addWidget(self.poster_btn)
-        # 行尾留 272px —— Tk 版是硬编码 padx=(0, 272) (产品文档 §6 #31,
-        # 视觉对齐的历史值), 这里照搬。挪按钮时**不动它**: 它是**行尾的
-        # 右边距** —— 右对齐的现在是「定点截图」(行尾最右那个按钮),
-        # 它的右边缘与 Row 1 的「文件路径」输入框右边缘对齐。
-        row2.addSpacing(272)
+        # 行尾留 **172px** (2026-11-30 用户要求: 「清除记录」与「定点截图」
+        # 一起**往右移 100px** → 272 - 100 = 172)。
+        #
+        # 原本是 272px —— Tk 版硬编码的 padx=(0, 272) (产品文档 §6 #31,
+        # 视觉对齐的历史值)。它就是**行尾的右边距**: 按钮是右对齐的
+        # (前面有 addStretch(1)), 所以右边距缩 100 → 两个按钮整体右移 100。
+        row2.addSpacing(172)
         root.addLayout(row2)
 
         # === 表格区 ===

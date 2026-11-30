@@ -309,12 +309,18 @@ def _run() -> int:
           f"visible={win.poster_btn.isVisible()}")
     check("「下载海报」按钮还在 (代码没删)",
           win.poster_btn is not None and win.poster_btn.text() == '下载海报')
-    # 行尾**最右**的可见按钮 = 「定点截图」(「下载海报」藏了之后)
-    check("行尾最右的**可见**按钮是「定点截图」, 贴着 Row 1 路径框右边缘",
-          abs(win.snapshot_btn.geometry().right()
-              - win.path_edit.geometry().right()) < 40,
+    # 2026-11-30 (用户要求): 「清除记录」与「定点截图」一起**往右移 100px**
+    # → 行尾右边距 272 → 172 → 两个按钮整体右移 100。
+    # ⚠️ **视觉对齐被有意打破**了 —— 原本行尾最右的可见按钮(「定点截图」)的
+    #    右边缘与 Row 1 路径框右边缘对齐 (那是 272px 这个历史值的用意),
+    #    现在右移了 100px → **不再对齐**。这是用户明确要求的, 不是回归。
+    check("「清除记录」与「定点截图」已**右移 100px** "
+          "(不再与路径框右边缘对齐)",
+          win.snapshot_btn.geometry().right()
+          - win.path_edit.geometry().right() > 60,
           f"snapshot_right={win.snapshot_btn.geometry().right()} "
-          f"path_right={win.path_edit.geometry().right()}")
+          f"path_right={win.path_edit.geometry().right()} "
+          f"差={win.snapshot_btn.geometry().right() - win.path_edit.geometry().right()}")
     check("「定点截图」与「清除记录」紧挨着 (中间没有大空隙)",
           win.snapshot_btn.x() - win.clear_btn.x() < 120,
           f"gap={win.snapshot_btn.x() - win.clear_btn.x()}")
