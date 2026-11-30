@@ -1047,8 +1047,17 @@ def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
         # 报告**实际用的**后端 —— 主线程拿它更新状态行
         # (GPU 连续失败被关掉时, 这里报的是 None = CPU)
         final_backend = state['backend']
-    result_queue.put(('done', (done, total, cancel_event.is_set())))
+    # ⚠️ **消息顺序很重要** (2026-11-30): `backend` / `gpu_error` 必须排在
+    # `done` **前面** —— 主线程是按顺序处理队列的, 而 `_on_snap_done`
+    # (在 `done` 时触发) 要用 `_active_backend` 显示 [GPU]/[CPU]、还要用
+    # `_gpu_error` 弹窗说明原因。先放 `done` 的话, 那两个值都还是**旧的**
+    # → 状态行显示错、弹窗也不会弹。
+    if final_backend is None and backend is not None:
+        # GPU 试过了但没成功 → 把原因带回去。用户报告「探测到 d3d11va
+        # 但跑出来是 CPU」时, **这个才是要查的东西**。
+        result_queue.put(('gpu_error', video_core.LAST_GPU_ERROR))
     result_queue.put(('backend', final_backend))
+    result_queue.put(('done', (done, total, cancel_event.is_set())))
 
 
 def _existing_worker(files, output_dir, cancel_event, result_queue):
@@ -1161,6 +1170,9 @@ class SnapshotDialog(QDialog):
         # 本轮实际用的硬件解码后端 (None = 纯 CPU) —— 状态行要显示它
         # (2026-11-28 GPU 加速)
         self._active_backend = None
+        # GPU 试过了但没成功时的**原因** (2026-11-30) —— 抽帧结束时弹窗
+        # 显示。空 = GPU 没问题 (或者压根没用 GPU)。
+        self._gpu_error = ''
         # 「清除截图」用的两个标志:
         #   _cleared   —— 清除刚执行过。抽帧线程可能**正在抽**某一格, 那一格
         #                 随后报上来时直接删掉、不往界面上贴 (见 _mark_done)。
@@ -1766,6 +1778,10 @@ class SnapshotDialog(QDialog):
         elif msg_type == 'backend':
             # worker 报回来**实际用的**后端 (GPU 连续失败被关掉时是 None)
             self._active_backend = payload
+        elif msg_type == 'gpu_error':
+            # GPU 试过了但没成功 (2026-11-30) —— 存下来, 抽帧结束时
+            # **在状态行里说清楚为什么退回了 CPU**。
+            self._gpu_error = payload or ''
         elif msg_type == 'done':
             done, total, cancelled = payload
             self._on_snap_done(done, total, cancelled)
@@ -1865,6 +1881,27 @@ class SnapshotDialog(QDialog):
         self._cells_processed += 1
         self.progress.setValue(self._cells_processed)
 
+    def _show_gpu_error(self, detail: str) -> None:
+        """GPU 硬解失败 → **弹窗说清楚原因** (2026-11-30)。
+
+        为什么弹窗而不是只写在状态行: 状态行只有一行, 放不下 ffmpeg 的
+        报错全文 (而且很快就被下一条进度覆盖)。用户要能**复制**这段文字
+        出来查 —— 这正是「探测到 d3d11va 但跑出来是 CPU」这类问题唯一
+        能查清的途径。
+
+        只弹**一次** (在抽帧结束时), 不是每格都弹 —— 否则弹窗刷屏。
+        """
+        if not detail:
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Warning)
+        box.setWindowTitle('GPU 加速未生效')
+        box.setText('显卡硬解没能用上, 已自动改用 CPU 抽帧 (结果不受影响)。\n'
+                    '下面是失败原因, 可复制出来排查:')
+        box.setDetailedText(detail)
+        box.setInformativeText('')
+        box.exec()
+
     def _update_status(self, done: int, total: int, current: str) -> None:
         if self._state != 'running':
             return
@@ -1906,6 +1943,12 @@ class SnapshotDialog(QDialog):
                 f"({done - self._failed_count} 成功, {self._failed_count} 失败) "
                 f"[{tag}]")
             self.progress.setValue(self.progress.maximum())
+            # GPU 试过了但没成功 → **说清楚为什么** (2026-11-30)。
+            # 之前只显示 [CPU], 用户完全不知道 GPU 到底出了什么事 ——
+            # 「探测到 d3d11va 但跑出来是 CPU」就是这么来的。
+            if self._gpu_error:
+                self._show_gpu_error(self._gpu_error)
+                self._gpu_error = ''
         self._update_clear_btn()
 
     # ---- 点缩略图 → 放大窗口 ----

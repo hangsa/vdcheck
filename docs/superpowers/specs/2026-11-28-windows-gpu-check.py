@@ -124,6 +124,31 @@ def main() -> int:
     print(f"  GPU 耗时: {gpu_time * 1000:.0f} ms "
           f"(CPU {cpu_time * 1000:.0f} ms, "
           f"加速 {cpu_time / gpu_time if gpu_time else 0:.2f}×)")
+    if not ok:
+        # **这才是要查的** —— GPU 失败的原因 (CPU 回退会覆盖
+        # LAST_EXTRACT_ERROR, 所以这里必须看 LAST_GPU_ERROR)
+        print("\n  ❌ GPU 路径失败 —— 原因如下:\n")
+        print(video_core.LAST_GPU_ERROR or '  (没有记录到错误信息)')
+        print()
+
+    # ---- 4b. 抽帧时间点对不对 ----
+    section('4b. 抽出来的帧是不是**目标时间点**那一帧')
+    # 输出 seek (GPU) vs 输入 seek (CPU) 可能落在不同帧上 ——
+    # 抽帧要的是**精确的那一帧**, 所以这个必须核对。
+    for label, secs in (('5 秒', 5.0), ('8.4 秒', 8.4)):
+        c = os.path.join(mkdtemp(), 'c.png')
+        g = os.path.join(mkdtemp(), 'g.png')
+        rc_c, _ = run([ffmpeg, '-y', '-ss', f'{secs}', '-i', src,
+                       '-frames:v', '1', '-vf', 'scale=640:-1',
+                       '-c:v', 'png', c])
+        okg = video_core.extract_frame(src, secs, g, backend=backend)
+        same = False
+        if rc_c == 0 and okg and os.path.exists(c) and os.path.exists(g):
+            dc = open(c, 'rb').read()
+            dg = open(g, 'rb').read()
+            same = dc == dg
+        check(f'{label} 的 GPU 帧与 CPU 帧**逐字节一致**', same,
+              '不一致 → seek 落点有问题 (抽到的不是同一帧)')
 
     # ---- 5. 像素一致 ----
     section('5. GPU 与 CPU 的画面一致吗')

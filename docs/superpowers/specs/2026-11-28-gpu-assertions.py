@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import inspect
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _ROOT = os.path.dirname(os.path.dirname(os.path.dirname(_HERE)))
@@ -432,6 +433,131 @@ def test_gpu_checkbox_off_forces_cpu():
         win.close()
 
 
+def test_gpu_uses_output_seek() -> None:
+    """GPU 路径的 `-ss` 必须在 `-i` **之后** (输出 seek)。
+
+    为什么 (2026-11-30, 用户报告「探测到 d3d11va 但跑出来是 CPU」):
+      · **输入 seek** (`-ss` 在 `-i` 前) = 让 ffmpeg 跳到那个时间点, 它会
+        从关键帧解起再丢掉中间的帧 → 硬件解码器要在 seek 过程中**反复
+        重置**, D3D11VA 上这一步很容易失败; 而且抽出来的可能是**目标时间
+        之前**的帧
+      · **输出 seek** (`-ss` 在 `-i` 后) = 正常从头解, 到点了取帧 → 硬件
+        解码器一路顺畅, 抽出来的就是目标那一帧
+    CPU 路径**保持输入 seek** (它本来就工作正常, 而且快得多)。
+    """
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        captured.append(list(cmd))
+        return type('R', (), {'returncode': 0, 'stderr': b''})()
+
+    real_run = video_core.subprocess.run
+    video_core.subprocess.run = fake_run
+    try:
+        backend = video_core.HW_BACKENDS[0]
+        video_core._run_extract('in.mp4', 5.0, 'out.png', backend)
+        video_core._run_extract('in.mp4', 5.0, 'out.png', None)
+    finally:
+        video_core.subprocess.run = real_run
+
+    check('抓到两条命令', len(captured) == 2, f"got={len(captured)}")
+    if len(captured) != 2:
+        return
+
+    gpu_cmd, cpu_cmd = captured
+    try:
+        gi = gpu_cmd.index('-i')
+        gss = gpu_cmd.index('-ss')
+    except ValueError:
+        check('GPU 命令里有 -i 和 -ss', False, f'cmd={gpu_cmd}')
+        return
+    check('GPU: -ss 在 -i **之后** (输出 seek)', gss > gi,
+          f'-ss@{gss} -i@{gi}')
+
+    try:
+        ci = cpu_cmd.index('-i')
+        css = cpu_cmd.index('-ss')
+    except ValueError:
+        check('CPU 命令里有 -i 和 -ss', False, f'cmd={cpu_cmd}')
+        return
+    check('CPU: -ss 在 -i **之前** (输入 seek, 保持原样)', css < ci,
+          f'-ss@{css} -i@{ci}')
+
+
+def test_gpu_error_is_reported() -> None:
+    """GPU 失败的原因必须**留下来** (不被 CPU 的结果覆盖)。
+
+    用户报告「探测到 d3d11va 但跑出来是 CPU」时, **这个才是要查的东西**。
+    之前 stderr 被接走就扔了 → 完全无从查起。
+    """
+    check('video_core 有 LAST_GPU_ERROR', hasattr(video_core, 'LAST_GPU_ERROR'),
+          '缺这个 → GPU 失败原因无处可查')
+    check('video_core 有 LAST_EXTRACT_ERROR',
+          hasattr(video_core, 'LAST_EXTRACT_ERROR'),
+          '缺这个 → 抽帧失败原因无处可查')
+
+    # 造一个 GPU 失败、CPU 成功的场景
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        is_gpu = '-hwaccel' in cmd
+        if is_gpu:
+            return type('R', (), {'returncode': 1, 'stderr': b'GPU boom'})()
+        # CPU 成功
+        out = cmd[-1]
+        try:
+            open(out, 'wb').close()
+        except OSError:
+            pass
+        return type('R', (), {'returncode': 0, 'stderr': b''})()
+
+    real_run = video_core.subprocess.run
+    video_core.subprocess.run = fake_run
+    try:
+        backend = video_core.HW_BACKENDS[0]
+        ok = video_core.extract_frame('in.mp4', 5.0, 'out.png', backend=backend)
+    finally:
+        video_core.subprocess.run = real_run
+
+    check('GPU 失败 + CPU 成功 → 返回 True', ok, f'got={ok}')
+    check('LAST_GPU_ERROR 里有 GPU 的失败原因',
+          'GPU boom' in video_core.LAST_GPU_ERROR,
+          f"got={video_core.LAST_GPU_ERROR!r}")
+    check('LAST_GPU_ERROR 里有失败的那条命令',
+          '-hwaccel' in video_core.LAST_GPU_ERROR,
+          f"got={video_core.LAST_GPU_ERROR!r}")
+
+
+def test_worker_reports_gpu_error() -> None:
+    """worker 跑完 (GPU 被关掉) 时, 要把失败原因报回主线程。"""
+    src = inspect.getsource(video_qt._snapshot_worker)
+    check("worker 报了 ('gpu_error', ...)",
+          "'gpu_error'" in src,
+          '缺这个 → 界面只显示 [CPU], 用户不知道为什么')
+
+
+def test_gpu_error_message_order() -> None:
+    """`backend` / `gpu_error` 必须排在 `done` **前面**。
+
+    主线程按顺序处理队列 —— `_on_snap_done` (在 `done` 时触发) 要用
+    `_active_backend` 显示 [GPU]/[CPU]、还要用 `_gpu_error` 弹窗。
+    先放 `done` 的话, 那两个值都还是**旧的** → 状态行显示错、弹窗不弹。
+    """
+    src = inspect.getsource(video_qt._snapshot_worker)
+    i_backend = src.find("result_queue.put(('backend'")
+    i_gpuerr = src.find("result_queue.put(('gpu_error'")
+    i_done = src.find("result_queue.put(('done'")
+    check('三条消息都存在', -1 not in (i_backend, i_gpuerr, i_done),
+          f"backend@{i_backend} gpu_error@{i_gpuerr} done@{i_done}")
+    if -1 in (i_backend, i_gpuerr, i_done):
+        return
+    check('backend 排在 done 前面', i_backend < i_done,
+          f'backend@{i_backend} done@{i_done}')
+    check('gpu_error 排在 done 前面', i_gpuerr < i_done,
+          f'gpu_error@{i_gpuerr} done@{i_done}')
+
+
 def main() -> int:
     orig_warning = QMessageBox.warning
     orig_critical = QMessageBox.critical
@@ -456,6 +582,10 @@ def main() -> int:
         test_gpu_checkbox()
         test_status_shows_backend()
         test_gpu_checkbox_off_forces_cpu()
+        test_gpu_uses_output_seek()
+        test_gpu_error_is_reported()
+        test_worker_reports_gpu_error()
+        test_gpu_error_message_order()
     finally:
         QMessageBox.warning = orig_warning
         QMessageBox.critical = orig_critical

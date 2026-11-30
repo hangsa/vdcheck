@@ -527,6 +527,25 @@ class HwBackend:
 # CPU 滤镜链: 普通的软件缩放。
 CPU_VF = f'scale={EXTRACT_THUMB_W}:-1'
 
+# **最后一次抽帧失败的原因** (2026-11-30) —— 全局, 因为出错的细节在
+# `_run_extract` 里面, 而**报告**它的可能是另一个线程。
+#
+# 为什么需要它: GPU 路径失败时, `extract_frame` 会**静默**回退到 CPU →
+# 界面只显示 [CPU], **看不出** GPU 到底为什么不行。用户报告「探测到
+# d3d11va 但跑出来是 CPU」时, 没有这个就完全无从查起。
+#
+# 只保留**最后一条** —— 失败原因对排查来说都是同一个 (同一个命令形状),
+# 存一堆只会淹没真正要看的那条。
+LAST_EXTRACT_ERROR: str = ''
+
+# **最后一次 GPU 路径失败的详情** (2026-11-30) —— 与上面分开存。
+#
+# 为什么必须分开: `extract_frame` 先试 GPU (失败 → 记下原因), 再试 CPU
+# (可能成功 → 不记错误, 或者失败 → 记的是 **CPU** 的原因)。所以
+# `LAST_EXTRACT_ERROR` 里最后装的是 CPU 那次的结果 —— **真正要查的
+# GPU 失败原因被覆盖掉了**。这个全局专门留 GPU 那次的详情。
+LAST_GPU_ERROR: str = ''
+
 # 候选后端 (按优先级)。探测时**按这个顺序**取第一个能用的。
 #
 # ⚠️ `output_format` **不能省** —— 实测 (2026-11-28):
@@ -626,11 +645,21 @@ def extract_frame(
     ⚠️ **回退是必须的, 不是可选的** —— 实测 (2026-11-28): 有些文件
     (比如 444p 的) 硬件解码器**不支持**, GPU 路径会**直接失败、无输出**
     (不是变慢)。所以每个文件都得能落到 CPU 上。
+
+    ⚠️ **GPU 失败的原因单独记在 LAST_GPU_ERROR** (2026-11-30):
+       回退到 CPU 之后, `LAST_EXTRACT_ERROR` 里装的是 **CPU** 那次的结果
+       (或者 CPU 成功 → 根本没错误)。用户看到界面显示 [CPU] 却不知道为什么,
+       就是因为**真正的原因被 CPU 的成功覆盖掉了**。
+       `LAST_GPU_ERROR` 专门留 GPU 那次的失败详情 —— 它才是要查的东西。
     """
     if backend is not None:
+        global LAST_GPU_ERROR
         if _run_extract(input_path, seconds, output_path, backend):
+            LAST_GPU_ERROR = ''
             return True
-        # GPU 失败 → 回退 CPU (文件可能不支持这种硬解)
+        # GPU 失败 → 把原因留下来 (CPU 那次会覆盖 LAST_EXTRACT_ERROR)
+        LAST_GPU_ERROR = LAST_EXTRACT_ERROR
+        # 回退 CPU (文件可能不支持这种硬解)
         return _run_extract(input_path, seconds, output_path, None)
     return _run_extract(input_path, seconds, output_path, None)
 
@@ -645,7 +674,15 @@ def _run_extract(
 
     **单独拆出来**是为了让 `extract_frame` 的「GPU 失败 → CPU 回退」
     逻辑一眼能看懂 (两次调用的是同一个函数, 只是参数不同)。
+
+    ⚠️ **失败时把 ffmpeg 的 stderr 记进 LAST_EXTRACT_ERROR** (2026-11-30):
+       之前 stderr 被 `subprocess.PIPE` 接走就**扔了** → GPU 路径失败时
+       **完全看不到原因**, 界面只显示 [CPU]。用户报告「探测到 d3d11va
+       但实际跑出来是 CPU」—— 没有任何线索可查。现在保留最后一条错误,
+       由 Windows 验证脚本 / 日志读出来。
     """
+    # `global` 必须写在**函数体顶层** —— 写在 if/except 块里是语法错误
+    global LAST_EXTRACT_ERROR
     try:
         ffmpeg = get_ffmpeg_path()
         kwargs = {
@@ -664,17 +701,49 @@ def _run_extract(
         cmd = [ffmpeg, '-y']
         if backend is not None:
             cmd += backend.input_args()
+        # ⚠️ **-ss 放在 -i 后面** (输出 seek), 不是前面 (输入 seek)。
+        #
+        # 为什么 (2026-11-30 实测 + FFmpeg 文档):
+        #   · **输入 seek** (`-ss` 在 `-i` 前) = 让 ffmpeg **跳到**那个时间点,
+        #     它会从关键帧解起再丢掉中间的帧 → 硬件解码器要在 seek 过程中
+        #     **反复重置**, D3D11VA 上这一步很容易失败
+        #     (实测: 报 "Impossible to open the file" / hwaccel 初始化失败),
+        #     而且抽出来的可能是**目标时间之前**的帧
+        #   · **输出 seek** (`-ss` 在 `-i` 后) = 正常从头解, 到点了取帧 →
+        #     硬件解码器一路顺畅, 抽出来的**就是**目标那一帧
+        #
+        # 代价: 输出 seek 要从 0 解到目标时间 (比输入 seek 慢), 但既然
+        # **整个文件都要解**, 硬件解码的提速正好补回来 —— 而输入 seek
+        # 在 GPU 上根本不工作, 快也没用。
+        #
+        # CPU 路径**保持原样** (输入 seek) —— 它本来就工作正常, 而且输入
+        # seek 快得多 (不用从 0 解)。两条路各取所长。
+        if backend is None:
+            cmd += ['-ss', f'{seconds:.6f}']
         cmd += [
-            '-ss', f'{seconds:.6f}',
             '-i', input_path,
+        ]
+        if backend is not None:
+            cmd += ['-ss', f'{seconds:.6f}']
+        cmd += [
             '-frames:v', '1',
             '-vf', backend.vf if backend is not None else CPU_VF,
             '-c:v', 'png',
             output_path,
         ]
         result = subprocess.run(cmd, **kwargs)
-        return result.returncode == 0 and os.path.exists(output_path)
-    except (subprocess.TimeoutExpired, OSError):
+        ok = result.returncode == 0 and os.path.exists(output_path)
+        if not ok:
+            # 记下失败原因 (只留最后一条) —— 见上面的说明
+            err = (result.stderr or b'').decode('utf-8', errors='replace')
+            LAST_EXTRACT_ERROR = (
+                f'ffmpeg exit={result.returncode}\n'
+                f'命令: {" ".join(cmd)}\n'
+                f'{err.strip()[-2000:]}'
+            )
+        return ok
+    except (subprocess.TimeoutExpired, OSError) as e:
+        LAST_EXTRACT_ERROR = f'{type(e).__name__}: {e}'
         # **不要**在这里加 AttributeError: 这一支当初只可能来自未加平台
         # 守卫的 subprocess.STARTUPINFO, 守卫(见上)已经把它堵上了 →
         # 现在它只能吞掉 try 块**内部**抛的 AttributeError (比如 kwargs

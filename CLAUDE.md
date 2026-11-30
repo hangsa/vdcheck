@@ -50,12 +50,12 @@ The pure functions in `video_core.py` (`parse_video_info`, `parse_threshold`, `f
 
 ## Architecture
 
-Three modules, ~5.4k lines total:
+Three modules, ~5.5k lines total:
 
 | File | Role |
 |---|---|
-| `video_core.py` (1527) | Pure logic. **No Qt, no Tk.** |
-| `video_qt.py` (3882) | The whole Qt GUI: models, main window, snapshot dialog, poster dialog, zoom window. |
+| `video_core.py` (1606) | Pure logic. **No Qt, no Tk.** |
+| `video_qt.py` (3925) | The whole Qt GUI: models, main window, snapshot dialog, poster dialog, zoom window. |
 | `video_checker.py` (39) | Entry point + re-exports of `video_core` names. **CRLF line endings.** |
 
 **Video analysis** (`video_core.py`, pure functions, testable in isolation):
@@ -146,6 +146,12 @@ The 浏览 button picks a **parent** folder and appends the fixed subfolder (`F\
 - **Two ffmpeg traps, both measured (2026-11-28)**:
   - **`-hwaccel_output_format` must be given explicitly.** Without it ffmpeg **silently falls back to software decode** — no error, but no GPU either. Every backend therefore sets it.
   - **`hwaccel` and the filter chain must be paired.** `scale_cuda` only accepts cuda frames, `scale` only accepts software frames; mixing them fails with *"Impossible to convert between the formats"*. The `cuda` backend therefore has its own template (`scale_cuda=… ,hwdownload,format=nv12`) and the others share `hwdownload,format=nv12,scale=…`.
+- **The GPU path uses an **output** seek; the CPU path keeps an **input** seek** (2026-11-30, after the user reported "the build detects `d3d11va` but the run shows `[CPU]`").
+  - **Input seek** (`-ss` **before** `-i`) makes ffmpeg *jump* to the timestamp: it decodes from the previous keyframe and throws the frames away → the hardware decoder has to **reset repeatedly** during the seek, which fails easily on D3D11VA; the extracted frame may also be from *before* the target time.
+  - **Output seek** (`-ss` **after** `-i`) decodes normally and grabs the frame at the time → the hardware decoder runs smoothly and the frame is exactly the requested one.
+  - The CPU path keeps the input seek — it works fine there and is much faster (no decoding from 0). Each path takes what suits it.
+  - Cost: output seek decodes from 0 to the target — slower in principle, but the file is decoded **anyway**, so the hardware speed-up pays it back; meanwhile input seek does not work on the GPU at all, so being faster is pointless.
+- **Failures are no longer swallowed** (2026-11-30). `video_core.LAST_EXTRACT_ERROR` holds the last failure (command + ffmpeg's stderr) and `video_core.LAST_GPU_ERROR` holds the **GPU** failure specifically — the CPU retry overwrites `LAST_EXTRACT_ERROR`, so without a separate global the actual reason to investigate is lost. When the GPU gets switched off, the dialog pops up a **「GPU 加速未生效」** box with the details (copyable).
 - **Per-file CPU fallback is mandatory.** Some files cannot be hardware-decoded at all (e.g. 444p) — the GPU path then **fails outright with no output** (it does not merely get slower). `video_core.extract_frame(path, seconds, out, backend=…)` tries the GPU path and, on failure, retries on the CPU.
 - **`extract_frame` stays backward compatible**: `backend` is an optional keyword; the existing three-argument call is unchanged. The worker calls it **without** the `backend` keyword on the CPU path — the assertion scripts replace `video_qt.extract_frame` with three-argument fakes, and an extra `backend=None` would raise `TypeError` and silently extract **nothing**.
 - **Consecutive GPU failures turn the GPU off** (`_GPU_FAIL_THRESHOLD = 3`): if the GPU path fails three times in a row, the rest of the round goes to the CPU — otherwise every remaining file pays a ~90 ms failed attempt. The worker reports the backend actually used back to the GUI via a `('backend', …)` message.
