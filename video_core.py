@@ -683,35 +683,58 @@ def extract_frame(
 
 def benchmark_extract_strategies(
     input_path: str,
-    seconds: float,
+    seconds: float | list[float],
 ) -> tuple[bool, float]:
     """实测: 这个文件用 GPU 抽这一帧, 比用 CPU **快**吗?
 
     返回 `(gpu_is_faster, gpu_seconds)`。GPU 更快 → True。
 
+    `seconds` 可以是**一个**时间点, 也可以是**一串**时间点 (这个视频
+    要抽的全部格子)。给一串时, 测**最靠后的那个** —— 那是最坏情况
+    (GPU 的耗时随位置单调上升), 也最该避开。
+
     **为什么要实测而不是拍脑袋** (2026-11-30): 用户在 RTX 3060 + i5-12490F
-    上发现 GPU 反而**更慢**。实测拆解下来 (macOS videotoolbox 当替身, 4K 长 GOP):
+    上发现 GPU 反而**更慢**。
 
-        | 目标位置 | CPU   | GPU   |
-        |----------|-------|-------|
-        | 文件开头 | 0.07s | 0.23s |  ← GPU 慢 3×
-        | 20 秒处  | 0.48s | 2.93s |  ← GPU 慢 6×
+    **根因 (实测拆解出来的)**: **硬件解码器不会「跳帧」**。
+    ffmpeg 的 h264 **软件解码器**支持 `skip_frame` → 输入 seek 时, 解到
+    关键帧后中间那些帧**不解码**直接扔掉; 而**硬件解码器没有这个能力**
+    → 整个 GOP 的帧都得**真的解出来**。
 
-    **GPU 慢的根源是 seek, 不是解码**: 硬件解码器在跳到目标位置时要
-    **反复重置** (每个 GOP 都可能重来一遍), 而 CPU 解码器可以直接跳到
-    关键帧再丢掉中间的帧。而抽**一帧**这个场景, 成本大头恰恰是定位。
+    实测 (4K, macOS videotoolbox 当 D3D11VA 的替身, 目标 20 秒处):
 
-    → GPU 真正占优的场景是「**解码是瓶颈**」: 长 GOP / 4K / 高码率,
-      而且时间点靠前。别的场景 CPU 反而更快。
+        | GOP 长度 | CPU   | GPU    |
+        |----------|-------|--------|
+        | 25 帧    | 0.07s | 0.14s  |  ← GOP 小, 差距也小
+        | 750 帧   | 0.27s | 3.72s  |  ← GOP 大, 差距**爆炸**
 
-    这个函数**真的跑一遍**两种策略再比 —— 每种只花几十~几百毫秒,
-    换来整轮抽帧走对路, 划算。
+    → **GPU 的耗时正比于 GOP 长度**, 而 CPU 几乎不受影响。
+
+    所以「GPU 解码 + CPU 定位」这种混合方案**行不通**: ffmpeg 只有**一个**
+    解码器, 不能一半用 CPU 一半用 GPU。要让 GPU 解码, 它就得把整个 GOP
+    解出来 —— 而那正是慢的根源。
+
+    → **只有「GOP 短」的文件才值得走 GPU**。本函数**真的跑一遍**两种策略
+    再比, 每种只花几十毫秒~几秒, 换来整轮抽帧走对路, 划算。
+
+    ⚠️ **测最靠后的那个时间点** (2026-11-30): GPU 的耗时随目标位置
+    **单调上升** (要从 0 解到目标), 而 CPU 基本不变 → 只测开头那个时间点
+    会**低估** GPU 的代价 → 结论会是错的。所以用**时间点里最靠后的那个**
+    来测 —— 那是最坏情况, 也是最该避开的。
 
     ⚠️ GPU 那次失败 → **当 CPU 快** (返回 False) —— 反正它也跑不通。
     """
     import os as _os
     import tempfile as _tempfile
     import time as _time
+
+    # ⚠️ **用最靠后的那个时间点测** —— GPU 的耗时随目标位置单调上升
+    # (要从 0 解到目标), 而 CPU 基本不变 → 测靠前的会**低估** GPU 的
+    # 代价 → 结论会是错的 (「GPU 划算」其实不划算)。
+    if isinstance(seconds, (list, tuple)):
+        secs = max(seconds) if seconds else 0.0
+    else:
+        secs = seconds
 
     # ⚠️ **测到临时文件, 不动 output_path** —— 测完之后真正抽帧还会写一遍
     #    output_path。用临时文件是怕「GPU 那次失败留下半个文件」。
@@ -722,7 +745,7 @@ def benchmark_extract_strategies(
     try:
         # 先测 CPU (它一定跑得通 —— 现有行为, 没有它就抽不出帧)
         t0 = _time.monotonic()
-        cpu_ok = _run_extract(input_path, seconds, cpu_out, None)
+        cpu_ok = _run_extract(input_path, secs, cpu_out, None)
         cpu_time = _time.monotonic() - t0
         if not cpu_ok:
             return False, 0.0
@@ -731,7 +754,7 @@ def benchmark_extract_strategies(
         if not backend:
             return False, 0.0
         t0 = _time.monotonic()
-        gpu_ok = _run_extract(input_path, seconds, gpu_out, backend[0])
+        gpu_ok = _run_extract(input_path, secs, gpu_out, backend[0])
         gpu_time = _time.monotonic() - t0
         if not gpu_ok:
             return False, 0.0

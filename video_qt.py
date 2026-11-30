@@ -956,8 +956,7 @@ def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
     def _run_one(r, c, token, info) -> None:
         """抽一格 → 往队列里报结果。**不碰**共享计数器 (调用方加锁)。"""
         if cancel_event.is_set():
-            return
-        # 暂停中 → 停住 (当前这格还没开始, 不动它)
+            return        # 暂停中 → 停住 (当前这格还没开始, 不动它)
         while not pause_event.is_set():
             if cancel_event.is_set():
                 return
@@ -986,8 +985,7 @@ def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
                 state['done'] += 1
             return
         base = os.path.splitext(info.title)[0] or 'video'
-        out_name = f"{base}_t{c + 1}_{time_token_to_string(token)}.png"
-        # **锁内认领输出路径** —— 撞车的两格不能写同一个文件。
+        out_name = f"{base}_t{c + 1}_{time_token_to_string(token)}.png"        # **锁内认领输出路径** —— 撞车的两格不能写同一个文件。
         # 在锁里做「检查 + 占位」两步 (原子), 网络/磁盘 IO 在锁外。
         with lock:
             out_path = os.path.join(output_dir, out_name)
@@ -1015,19 +1013,40 @@ def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
         if use_backend is not None and not measured:
             # ⚠️ **实测这个文件用 GPU 快不快** (2026-11-30)
             #
-            # 为什么: 用户实测 RTX 3060 上 GPU 反而**更慢** —— 抽**一帧**
-            # 的成本大头是**定位**而不是解码, 而硬件解码器在 seek 上
-            # **更慢** (要反复重置)。所以「GPU 一定更快」是**错的**。
+            # 为什么: 用户实测 RTX 3060 上 GPU 反而**更慢** —— **硬件解码器
+            # 不会「跳帧」**: ffmpeg 的 h264 **软件解码器**支持 `skip_frame`
+            # → 输入 seek 时解到关键帧后, 中间的帧**不解码**直接扔掉;
+            # 而**硬件解码器没这个能力** → 整个 GOP 的帧都得真的解出来。
+            # 实测 (4K, 目标 20 秒处):
+            #     GOP=25  帧: CPU 0.07s  vs GPU 0.14s
+            #     GOP=750 帧: CPU 0.27s  vs GPU 3.72s   ← GOP 越大差越多
+            # → **GPU 的耗时正比于 GOP 长度**, CPU 几乎不受影响。
             #
             # 测一次的成本: 两种策略各跑一遍 (~0.1~3s), 换来这个文件
             # 剩下的所有格子都走**快的那条**。同一个文件的各个时间点
             # 特性相同 → 测一次就够, 不必每格都测。
+            #
+            # ⚠️ 传**全部时间点** → 基准会用**最靠后的那个**去测 (最坏情况)。
+            #    GPU 的耗时随位置单调上升, 测靠前的会**低估**代价 → 误判。
             if need_bench:
+                # ⚠️ 传**全部时间点** → 基准会用**最靠后的那个**去测
+                #    (最坏情况)。GPU 的耗时随位置单调上升, 测靠前的会
+                #    **低估**代价 → 误判成「GPU 划算」。
+                all_seconds = []
+                for tok in tokens:
+                    try:
+                        all_seconds.append(actual_seconds_for_token(
+                            tok, info.frame_rate_fps,
+                            info.duration_seconds))
+                    except ValueError:
+                        pass          # 逆时间点超片长 → 那一格本来就失败
+                if not all_seconds:
+                    all_seconds = [seconds]
                 # ⚠️ 用 `video_core.benchmark_extract_strategies` 而不是
                 #    直接调 `_run_extract` —— 断言脚本把 `extract_frame`
                 #    换成了假函数, 基准测试也要能**被换掉**。
                 faster, _ = video_core.benchmark_extract_strategies(
-                    path, seconds)
+                    path, all_seconds)
                 with lock:
                     if not faster:
                         # GPU 不划算 → 这个文件走 CPU

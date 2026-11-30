@@ -672,6 +672,43 @@ def test_worker_benchmarks_once_per_file() -> None:
           '缺这个 → 每个格子都测一遍, 白白慢一倍')
 
 
+def test_benchmark_uses_worst_case_timestamp() -> None:
+    """基准必须用**最靠后的**时间点测 (2026-11-30)。
+
+    GPU 的耗时随目标位置**单调上升** (要从 0 解到目标), 而 CPU 基本不变。
+    测靠前的时间点 → **低估** GPU 的代价 → 误判成「GPU 划算」→
+    整轮都走 GPU → 用户看到「GPU 比 CPU 慢」。
+    """
+    import inspect as _inspect
+    src = _inspect.getsource(video_core.benchmark_extract_strategies)
+    check('基准支持传**一串**时间点', 'list' in src or 'tuple' in src,
+          '只能传一个时间点 → 没法测最坏情况')
+    check('基准取的是 **max** (最靠后)', 'max(' in src,
+          '没取 max → 可能测了靠前的时间点 → 低估 GPU 代价')
+
+    # 行为验证: 给一串, 看看用的是哪个
+    used: list[float] = []
+
+    def fake_run_extract(path, seconds, out_path, backend):
+        used.append(seconds)
+        return True
+
+    real = video_core._run_extract
+    real_detect = video_core.detect_hw_backends
+    video_core._run_extract = fake_run_extract
+    video_core.detect_hw_backends = lambda: (video_core.HW_BACKENDS[0],)
+    try:
+        video_core.benchmark_extract_strategies(
+            'x.mp4', [1.0, 30.0, 12.0])
+    finally:
+        video_core._run_extract = real
+        video_core.detect_hw_backends = real_detect
+
+    check('测的是**最靠后**的那个时间点 (30.0)',
+          used and all(abs(u - 30.0) < 0.001 for u in used),
+          f"used={used}")
+
+
 def main() -> int:
     orig_warning = QMessageBox.warning
     orig_critical = QMessageBox.critical
@@ -705,6 +742,7 @@ def main() -> int:
         test_benchmark_picks_the_faster_strategy()
         test_benchmark_gpu_failure_counts_as_cpu()
         test_worker_benchmarks_once_per_file()
+        test_benchmark_uses_worst_case_timestamp()
     finally:
         QMessageBox.warning = orig_warning
         QMessageBox.critical = orig_critical
