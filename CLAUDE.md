@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 **视频码率检查器** (Video Bitrate Checker) — a Chinese-language PySide6 desktop app that scans a directory of video files (or files dropped onto the window), calls `ffprobe` on each, and flags which files meet a user-configured bitrate threshold (default 30000 kbps) **and** sample-rate threshold (default 48 kHz). Users can then move all passing — or all scanned — files to a destination folder. A secondary "定点截图" (fixed-timestamp screenshot) dialog extracts frames at chosen timestamps for eyeball comparison.
 
-The GUI was Tkinter (v3.3) until v4.0 replaced it with PySide6 / `QTableView`. That rewrite lived on the `refactor/qtableview` branch and was fast-forward-merged into `main` (branch deleted) — **`main` is the PySide6 line, currently v4.5** (v4.0 = the Qt rewrite, v4.1 = 定点截图的「查看已有截图」, v4.2 = 「下载海报」, v4.3 = 定点截图的「删除时间点」与「逆时间点」, v4.4 = 定点截图的「清除截图」, v4.5 = 定点截图的「使用 GPU」+ 两条路并行 + 「下载海报」入口隐藏 + 按钮右移 100px). The behavioral spec lives in `docs/产品文档.md` and is framework-agnostic — it is the acceptance baseline.
+The GUI was Tkinter (v3.3) until v4.0 replaced it with PySide6 / `QTableView`. That rewrite lived on the `refactor/qtableview` branch and was fast-forward-merged into `main` (branch deleted) — **`main` is the PySide6 line, currently v4.5** (v4.0 = the Qt rewrite, v4.1 = 定点截图的「查看已有截图」, v4.2 = 「下载海报」, v4.3 = 定点截图的「删除时间点」与「逆时间点」, v4.4 = 定点截图的「清除截图」, v4.5 = 定点截图的「使用 GPU」+ 两条路并行 + 「下载海报」入口隐藏 + 按钮右移 100px + **「人物海报」**). The behavioral spec lives in `docs/产品文档.md` and is framework-agnostic — it is the acceptance baseline.
 
 ## Running
 
@@ -30,7 +30,9 @@ pyinstaller video_checker.spec
 
 There is no equivalent macOS/Linux build script — `build.bat` is Windows-only (relies on `cmd` builtins + `powershell`). For dev on those platforms, just `python video_checker.py`.
 
-`video_checker.spec` packs the `ffprobe/` directory via `get_ffprobe_data()` and declares a `PYSIDE6_EXCLUDES` list of PySide6 modules the app doesn't use. The excludes were verified against the *link-time* dependency graph (`otool -L`): `QtWidgets` links only `QtCore` + `QtGui` — **not** `QtNetwork`. What the excludes actually buy: `QtNetwork`'s extension module and its `tls` / `networkinformation` plugin families (OpenSSL backends) drop out of the bundle. The Qt C++ frameworks that survive (e.g. `QtSvg`, `QtQml`) come in via **plugins**, which Python-module excludes cannot remove.
+`video_checker.spec` packs the `ffprobe/` directory via `get_ffprobe_data()`, the **`models/` directory** (the YuNet face model) via `get_models_data()`, and OpenCV via `get_opencv_data()` (`collect_all('cv2')` — cv2's dynamic deps are **not** fully caught by PyInstaller's default hooks; one missing `.dll` = the exe crashes on startup). It also declares a `PYSIDE6_EXCLUDES` list of PySide6 modules the app doesn't use.
+
+`build.bat` installs `opencv-contrib-python-headless>=4.8,<5` (the **contrib** package — the main one has no `TrackerKCF`; and **<5** — OpenCV 5 removed `CascadeClassifier` and the bundled Haar XMLs). A failed OpenCV install **must not** fail the build: 「人物海报」 then shows a 「需要 OpenCV」 box and everything else works. The excludes were verified against the *link-time* dependency graph (`otool -L`): `QtWidgets` links only `QtCore` + `QtGui` — **not** `QtNetwork`. What the excludes actually buy: `QtNetwork`'s extension module and its `tls` / `networkinformation` plugin families (OpenSSL backends) drop out of the bundle. The Qt C++ frameworks that survive (e.g. `QtSvg`, `QtQml`) come in via **plugins**, which Python-module excludes cannot remove.
 
 ## Testing
 
@@ -46,17 +48,32 @@ Run **every** script before claiming a change is done:
 for f in docs/superpowers/specs/*-assertions.py; do QT_QPA_PLATFORM=offscreen python3 "$f" >/dev/null || echo "FAIL $(basename $f)"; done
 ```
 
-The pure functions in `video_core.py` (`parse_video_info`, `parse_threshold`, `format_duration`, `format_file_size`, `format_title`, `truncate_text`, `scan_video_files`, `run_ffprobe_many`, `parse_snapshot_filename`, `scan_existing_snapshots`, `match_snapshots`, `time_token_sort_key`, `unique_snapshot_paths`, `read_tabular_document`, `guess_clipname_column`, `guess_link_columns`, `guess_partname_column`, `unique_poster_path`, `is_reverse_token`, `strip_reverse_marker`, `actual_seconds_for_token`, `render_filename`, `extension_for_url`, `poster_default_dir`, `build_poster_jobs`, `download_poster`, `_cell_fg`, `_extract_sort_key`, `_next_sort_state`, `_header_text_with_arrow`) are the testable seam — import them directly, no fixtures needed. `video_checker.py` re-exports them so older scripts that do `from video_checker import X` still work.
+The pure functions in `video_core.py` (`parse_video_info`, `parse_threshold`, `format_duration`, `format_file_size`, `format_title`, `truncate_text`, `scan_video_files`, `run_ffprobe_many`, `parse_snapshot_filename`, `scan_existing_snapshots`, `match_snapshots`, `time_token_sort_key`, `unique_snapshot_paths`, `read_tabular_document`, `guess_clipname_column`, `guess_link_columns`, `guess_partname_column`, `unique_poster_path`, `is_reverse_token`, `strip_reverse_marker`, `actual_seconds_for_token`, `render_filename`, `extension_for_url`, `poster_default_dir`, `build_poster_jobs`, `download_poster`, `_cell_fg`, `_extract_sort_key`, `_next_sort_state`, `_header_text_with_arrow`) are the testable seam — import them directly, no fixtures needed.
+
+`video_poster.py` has its own seam — all the **pure** functions work **without
+OpenCV installed**: `is_scene_cut`, `composition_score`, `sharpness_score`,
+`brightness_score`, `contrast_score`, `clutter_score`, `subject_score`,
+`frame_score`, `should_merge_tracks`, `merge_tracks`, `frames_similar`,
+`select_best`, `sample_interval_seconds`, `poster_filename`, `poster_dest_for`.
+The OpenCV-dependent ones (`detect_faces`, `frame_metrics`, `analyze_video`,
+`extract_frame_at`, `iter_sampled_frames`) need `opencv-contrib-python-headless`. `video_checker.py` re-exports them so older scripts that do `from video_checker import X` still work.
 
 ## Architecture
 
-Three modules, ~5.7k lines total:
+Four modules, ~7k lines total:
 
 | File | Role |
 |---|---|
 | `video_core.py` (1707) | Pure logic. **No Qt, no Tk.** |
-| `video_qt.py` (4002) | The whole Qt GUI: models, main window, snapshot dialog, poster dialog, zoom window. |
+| `video_poster.py` (710) | 「人物海报」feature logic. **No Qt** — but needs **OpenCV** (see below). |
+| `video_qt.py` (4525) | The whole Qt GUI: models, main window, snapshot dialog, poster dialog, zoom window. |
 | `video_checker.py` (39) | Entry point + re-exports of `video_core` names. **CRLF line endings.** |
+
+`video_poster.py` is **separate from `video_core.py` on purpose**: `video_core` is
+「generic computation」, `video_poster` is **one whole feature** (detect → score →
+track → select). It would bloat `video_core` by thousands of lines. It is also the
+**only** module that needs OpenCV — and it must stay **importable without OpenCV**
+(so the GUI can start and show 「需要 OpenCV」 instead of crashing).
 
 **Video analysis** (`video_core.py`, pure functions, testable in isolation):
 - `scan_video_files(directory, recursive)` — enumerates files matching `VIDEO_EXTENSIONS` (36 extensions, case-insensitive; `os.walk` when recursive, `os.listdir` otherwise, unsorted)
@@ -201,6 +218,65 @@ The 浏览 button picks a **parent** folder and appends the fixed subfolder (`F\
 - **While paused, clearing ends the round**: the extract worker is a **forward-only** loop, so cells it already passed cannot be re-extracted — ending it is the only predictable outcome. `_cancel` + `_pause` are set, the worker exits, `_on_snap_done(cancelled=True)` puts the state back to `idle` and the button back to 「开始截图」. The status line then says 「已清除 …」, not 「抽帧已取消」 (`_clear_msg`).
 - **The late cell race**: the worker may be *mid-extraction* when the pause lands, so its file is written after the clear. `_mark_done` therefore checks the `_cleared` flag — such a file is **deleted on arrival** and never pasted into the grid (otherwise a screenshot would reappear right after being cleared).
 - Cleared cells go back to **`'idle'`** (grey 「…」); **failed cells (red ×) and `'empty'` cells are left alone** — they are not screenshots. The progress bar resets to 0.
+
+**人物海报** (2026-12-02) — the snapshot dialog's **second mode**. It picks
+frames that **contain the main character, look clean, and are pleasant** — 1~3 per
+video, **original resolution**.
+
+- **Entry is INSIDE the snapshot dialog**, not the main window. The user's flow is
+  「检测 → 进弹窗 → 出图」→ the file list is the **same** `video_results`, so
+  switching modes needs no re-selection, and the two modes can be toggled back
+  and forth. The main window has **zero** new buttons.
+  - `PosterPanel` lives in a `QStackedWidget` next to the snapshot grid. The
+    「人物海报」button toggles: title → 「人物海报」, grid → poster panel, the
+    timepoint row hides, 「开始截图」→ 「开始精选」.
+  - ⚠️ The panel must receive the **dialog explicitly** — `self.parent()` is the
+    `QStackedWidget`, and `parent.parent()` is `None` at construction time (the
+    panel is not `addWidget`-ed yet).
+  - ⚠️ `QHBoxLayout` has **no** `setVisible` → the timepoint row needs a
+    `QWidget` container to be hidden.
+- **Algorithm — three stages** (`video_poster.analyze_video`):
+  1. **Coarse filter** (every sampled frame, no tracking): ffmpeg `-vf fps=N`
+     sampling (**drops frames during decode**) → YuNet face detection → quality
+     metrics → scene-cut detection → top **50** candidates.
+  2. **Tracking** (only those 50): track along the timeline → accumulate each
+     track's **on-screen duration** → the longest one is the **main character**.
+     Tracking only the candidates (not every frame) costs **0.2 s** instead of
+     0.6 min — same accuracy.
+  3. **Select**: duration weight + composition/quality score → sort → dedup → top N.
+  - Scoring weights: 主体性 0.30 / 清晰度 0.20 / 构图 0.15 / 亮度 0.15 /
+    对比度 0.10 / 干净度 0.10, then × the duration bonus (up to +50 %).
+  - 「画面干净」 = 背景不杂乱 (Canny edge density **outside** the subject box)
+    + 没有转场模糊 (scene-cut detection **and** low Laplacian variance).
+  - 「人物在画面中央」 = distance from the subject-box centre to the golden
+    section point (portrait videos use 0.5 / 0.42).
+  - **Track merging** (user decision): gap < 5 s **and** horizontal distance
+    < 25 % of the width **and** area ratio 0.5~2.0 → same person. Without the
+    5 s rule, a character who leaves for 10 s counts as two people and the
+    「longest on screen」 statistic is worthless.
+- **Face detection = YuNet** (`face_detection_yunet_2023mar.onnx`, **227 KB**, MIT).
+  - **Side faces must be detected** → Haar cascades only find frontal faces.
+  - **227 KB** → bundled into the exe, **no download at runtime**.
+  - **OpenCV 4.12 ships `cv2.FaceDetectorYN`** → **no onnxruntime, no torch**.
+  - ⚠️ Must be `2023mar` (fixed input shape); `2026may` is dynamic-input and
+    needs OpenCV 5.x.
+  - The model is found via `sys._MEIPASS/models/…` — the **same pattern** as
+    `ffprobe/` (see `video_poster.yunet_model_path`).
+- **Dependency**: `opencv-contrib-python-headless>=4.8,<5`
+  - ⚠️ **contrib** — the main package has **no** `TrackerKCF` (needed for tracking).
+  - ⚠️ **<5** — OpenCV 5.1.0 **removed** `CascadeClassifier` and the bundled
+    Haar XMLs (`cv2/data/` is empty).
+  - OpenCV is **optional**: without it the GUI still starts and 「人物海报」
+    shows a 「需要 OpenCV」 box with the install command.
+- **No GPU needed**: full pipeline measured at 124 fps (≈ 1 min per hour-long
+  video, single-threaded).
+- **Directory creation**: `MainWindow.ensure_poster_dir()` is the **fourth**
+  legitimate `makedirs` site (with `ensure_snapshot_dir` / `_move_files` /
+  `_on_download`) — scanning and browsing must **never** create a directory.
+- **Naming**: the worker is `_best_frames_worker`, **not** `_poster_worker` —
+  that name already belongs to the 「下载海报」download worker, and a collision
+  silently calls the wrong function. The message prefixes are `best_*` for the
+  same reason (`poster_done` also collided).
 
 **Poster dialog** — `PosterDialog(QDialog)`, opened from the main window's 下载海报 button (**the button is hidden as of 2026-11-28 — the entry is closed, the code is kept**). It reads a **spreadsheet of poster links** and downloads the images; it is **independent of the video scan** (no `video_results` needed).
 - **Modeless** (`setModal(False)` + `show()`, not `exec()`): 「下载海报」and 「视频检测」are two **separate features** that merely share the main window. With the poster dialog open the main window still scans, sorts and moves files. The main window keeps the dialog in `self._poster_dialog` (a modeless dialog must be referenced or Python GC takes it away) and re-raises the existing one instead of opening a second. `finished(int)` → `_on_poster_dialog_finished(result=0)` — the slot **must** accept the int, or PySide raises and the reference is never cleared.
