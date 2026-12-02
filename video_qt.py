@@ -26,10 +26,10 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QDialog,
-    QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QMainWindow,
-    QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-    QStatusBar, QStyle, QStyleOptionViewItem, QStyledItemDelegate, QTableView,
-    QVBoxLayout, QWidget,
+    QDoubleSpinBox, QFileDialog, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+    QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+    QSizePolicy, QSpinBox, QStackedWidget, QStatusBar, QStyle,
+    QStyleOptionViewItem, QStyledItemDelegate, QTableView, QVBoxLayout, QWidget,
 )
 
 from video_core import (
@@ -502,6 +502,17 @@ SNAPSHOT_PARALLEL_GPU = max(1, min(2, (os.cpu_count() or 2) - 2))
 # 但如果**连续**这么多个都失败, 说明这台机器/这批文件的 GPU 路径
 # 根本不通 → 再试下去只是每个文件白花一次 ~90ms 的失败开销。
 _GPU_FAIL_THRESHOLD = 3
+
+# 「人物海报」的**并行路数** (2026-12-02)。
+#
+# 一个视频是一个任务 (视频内部串行: 分析 → 选片 → 抽帧), 视频之间并行。
+# 视频内部**不并行**是有意的 —— 分析那一段是 YuNet 推理 + numpy 计算,
+# 都是 CPU 密集的, 单个视频内部再开线程只会抢核。
+#
+# 路数比抽帧多 (4 → 8): 因为每个任务的粒度是「一整个视频」而不是「一格」,
+# 任务之间的时间跨度大得多, 队列不容易断流; 而且海报只处理「检测结果里
+# 的视频」, 数量通常比格子数少, 开太多反而有大量线程在等 I/O。
+POSTER_PARALLEL = max(2, min(8, (os.cpu_count() or 2) - 2))
 
 # 自定义 role: 把单元格的抽帧状态递给 delegate (画面由 delegate 画)。
 # delegate **只认 role** —— `SnapshotDelegate.paint` 走 `index.data(...)`,
@@ -1129,6 +1140,155 @@ def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
     result_queue.put(('done', (done, total, cancel_event.is_set())))
 
 
+def _best_frames_worker(files, output_dir, cancel_event, result_queue,
+                        limit_per_video=3, sample_fps=2.0, parallel=None):
+    """「人物海报」的 worker (后台线程组)。
+
+    ⚠️ 名字**不是** `_poster_worker` —— 那个名字已经被「下载海报」弹窗
+    的下载 worker 占了 (两个完全不同的功能, 名字撞了会静默地调错)。
+
+    每个**视频**一个任务 (不是每格一个) —— 一个视频内部是串行的
+    (分析 → 选片 → 抽帧), 视频之间并行。
+
+    消息:
+      ('best_progress', (done, total, name))     处理到第几个视频
+      ('best_result', (row, [paths], scores))    一个视频的结果
+      ('best_failed', (row, reason))              这个视频失败了
+      ('best_done', (done, total, cancelled))
+
+    ⚠️ OpenCV **不是线程安全的** —— 每个 worker 线程各自建自己的
+    YuNet 实例 (见 `video_poster._yunet_net` 的 thread-local), 不共用。
+    """
+    import video_poster as vp  # noqa: PLC0415 (惰性: 没装 OpenCV 也能启动 GUI)
+
+    total = len(files)
+    workers = max(1, int(parallel if parallel is not None
+                         else POSTER_PARALLEL))
+    workers = min(workers, max(total, 1))
+
+    task_q: queue.Queue = queue.Queue()
+    for r, info in enumerate(files):
+        task_q.put((r, info))
+
+    lock = threading.Lock()
+    state = {'done': 0}
+    # 已经认领过的输出路径 (归一化后) —— 防止两条线程写同一个文件
+    claimed: set[str] = set()
+
+    def _next_task():
+        try:
+            return task_q.get_nowait()
+        except queue.Empty:
+            return None
+
+    def _claim_path(path: str) -> str:
+        """在**锁内**认领一个输出路径 (撞名就加 _1 / _2 后缀)。
+
+        与抽帧那边同一个套路 —— 两个视频的元数据 title 相同时会算出
+        同一个文件名, 并行写会把 PNG 写坏。
+        """
+        with lock:
+            if path not in claimed:
+                claimed.add(path)
+                return path
+            base, ext = os.path.splitext(path)
+            i = 1
+            while True:
+                cand = f'{base}_{i}{ext}'
+                if cand not in claimed:
+                    claimed.add(cand)
+                    return cand
+                i += 1
+
+    def _run_one(r, info) -> None:
+        if cancel_event.is_set():
+            return
+        try:
+            cands, tracks, w, h = vp.analyze_video(
+                info.full_path, sample_fps=sample_fps)
+        except Exception as exc:
+            result_queue.put(('best_failed', (r, str(exc))))
+            with lock:
+                state['done'] += 1
+                done = state['done']
+            result_queue.put(('best_progress', (done, total, info.title)))
+            return
+
+        if cancel_event.is_set():
+            return
+
+        # 「出现时间长」→ 给主体性加权。轨迹总时长归一化成 0~1 的加成。
+        track_seconds = {t.track_id: t.total_seconds for t in tracks}
+        max_seconds = max(track_seconds.values()) if track_seconds else 0.0
+        weight_of: dict[int, float] = {}
+        for fs in cands:
+            # 候选帧落在哪条轨迹上? 用「时间最近 + 位置最近」粗配
+            best_id = None
+            best_d = None
+            for t in tracks:
+                for ts in t.timestamps:
+                    d = abs(ts - fs.timestamp)
+                    if best_d is None or d < best_d:
+                        best_d = d
+                        best_id = t.track_id
+            if best_id is not None and max_seconds > 0:
+                # 出现越久 → 加成越大 (1.0 ~ 1.5)
+                weight_of[fs.index] = 1.0 + 0.5 * (
+                    track_seconds.get(best_id, 0.0) / max_seconds)
+            else:
+                weight_of[fs.index] = 1.0
+
+        rescored = []
+        for fs in cands:
+            fs.score = vp.frame_score(fs, w, h,
+                                      portrait=(h > w),
+                                      duration_weight=weight_of.get(fs.index, 1.0))
+            rescored.append(fs)
+
+        picked = vp.select_best(rescored, limit=limit_per_video)
+
+        # 抽成**原分辨率**的 PNG
+        paths: list[str] = []
+        scores: list[float] = []
+        base = os.path.splitext(info.title)[0] or 'video'
+        for i, fs in enumerate(picked, 1):
+            if cancel_event.is_set():
+                break
+            out_path = _claim_path(os.path.join(
+                output_dir, vp.poster_filename(base, i)))
+            if vp.extract_frame_at(info.full_path, fs.timestamp, out_path):
+                paths.append(out_path)
+                scores.append(fs.score)
+
+        if paths:
+            result_queue.put(('best_result', (r, paths, scores)))
+        else:
+            result_queue.put(('best_failed', (r, '没有找到合适的人物画面')))
+        with lock:
+            state['done'] += 1
+            done = state['done']
+        result_queue.put(('best_progress', (done, total, info.title)))
+
+    def _worker_loop() -> None:
+        while True:
+            task = _next_task()
+            if task is None:
+                return
+            r, info = task
+            _run_one(r, info)
+
+    threads = [threading.Thread(target=_worker_loop, daemon=True)
+               for _ in range(workers)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    with lock:
+        done = state['done']
+    result_queue.put(('best_done', (done, total, cancel_event.is_set())))
+
+
 def _existing_worker(files, output_dir, cancel_event, result_queue):
     """扫描截图目录 + 解码已有截图 (后台线程)。
 
@@ -1200,6 +1360,239 @@ def _existing_worker(files, output_dir, cancel_event, result_queue):
     result_queue.put(('existing_done', (matched, len(snaps), len(tokens))))
 
 
+class PosterPanel(QWidget):
+    """「人物海报」模式的面板 —— 装在定点截图弹窗里 (2026-12-02)。
+
+    和定点截图**共用一个弹窗**: 视频列表是同一份 (`self._files`),
+    切换模式不用重新选文件。用户在两种模式之间可以来回切。
+
+    面板内容:
+      · 一行: 每视频最多几张 + 采样间隔 + 输出地址
+      · 中间: 预览区 (每个视频一行, 最多 3 张缩略图)
+      · 底部: 状态行 + 进度条 (复用弹窗的)
+    """
+
+    #: 预览缩略图的宽度 (内存里只留这个尺寸, 放大时从磁盘重读原图)
+    PREVIEW_W = 320
+
+    def __init__(self, parent, files: list[VideoInfo], output_dir: str,
+                 dialog=None):
+        super().__init__(parent)
+        # ⚠️ 弹窗要**显式传进来** —— 面板被塞进 QStackedWidget 之后,
+        #    `parent.parent()` 拿到的可能是 None (构造时还没 addWidget)。
+        #    而且 `parent.parent()` 指的是 stack 不是弹窗 —— 靠猜很脆。
+        self._dialog = dialog
+        self._files = list(files)
+        self._output_dir = output_dir
+        # {视频下标: [(图片路径, 评分), ...]}
+        self._results: dict[int, list[tuple[str, float]]] = {}
+        self._failed: dict[int, str] = {}
+        self._state = 'idle'      # idle / running / done
+        self._cancel = threading.Event()
+        self._queue: queue.Queue = queue.Queue(maxsize=20)
+        self._thread = None
+        self._preview_labels: list[QLabel] = []
+
+        self._build()
+
+    def _build(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+
+        # === 第一行: 参数 ===
+        row = QHBoxLayout()
+        row.addWidget(QLabel('每视频最多'))
+        self.limit_spin = QSpinBox()
+        self.limit_spin.setRange(1, 5)
+        self.limit_spin.setValue(3)
+        row.addWidget(self.limit_spin)
+        row.addWidget(QLabel('张'))
+
+        row.addSpacing(15)
+        row.addWidget(QLabel('采样:'))
+        self.sample_spin = QDoubleSpinBox()
+        self.sample_spin.setRange(0.2, 10.0)
+        self.sample_spin.setSingleStep(0.5)
+        self.sample_spin.setValue(2.0)
+        self.sample_spin.setSuffix(' 帧/秒')
+        self.sample_spin.setToolTip(
+            '每秒采样几帧。越高越不容易漏掉好画面, 但越慢。\n'
+            '2 帧/秒 对绝大多数视频够用。')
+        row.addWidget(self.sample_spin)
+
+        row.addSpacing(15)
+        row.addWidget(QLabel('输出地址:'))
+        self.output_edit = QLineEdit(self._output_dir)
+        row.addWidget(self.output_edit, 1)
+        browse_btn = QPushButton('浏览')
+        browse_btn.clicked.connect(self._browse_output_dir)
+        row.addWidget(browse_btn)
+        root.addLayout(row)
+
+        # === 中间: 预览区 ===
+        self.preview_box = QVBoxLayout()
+        self.preview_box.setSpacing(6)
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        holder = QWidget()
+        holder.setLayout(self.preview_box)
+        scroll.setWidget(holder)
+        root.addWidget(scroll, 1)
+
+        # 每个视频一行
+        for idx, info in enumerate(self._files):
+            line = QHBoxLayout()
+            title = QLabel(info.title)
+            title.setMinimumWidth(220)
+            title.setMaximumWidth(260)
+            title.setToolTip(info.full_path)
+            line.addWidget(title)
+            labels: list[QLabel] = []
+            for slot in range(3):
+                lbl = QLabel('…')
+                lbl.setFixedSize(self.PREVIEW_W, 180)
+                lbl.setAlignment(Qt.AlignCenter)
+                lbl.setStyleSheet('QLabel { background: #2a2a2a; color: #888; }')
+                # 点击 → 放大 (和定点截图的格子一个交互)
+                lbl.mousePressEvent = self._make_click_handler(idx, slot)
+                line.addWidget(lbl)
+                labels.append(lbl)
+            self._preview_labels.append(labels)
+            self.preview_box.addLayout(line)
+        self.preview_box.addStretch(1)
+
+    def _make_click_handler(self, row: int, index: int):
+        """给某个预览格造一个点击处理函数 (闭包记住 row/index)。"""
+        def handler(event):
+            self.enlarge(row, index)
+        return handler
+
+    def _browse_output_dir(self) -> None:
+        dlg = QFileDialog.getExistingDirectory(
+            self, '选择海报输出目录', self.output_edit.text())
+        if dlg:
+            self.output_edit.setText(dlg)
+
+    # ---- 运行 ----
+
+    def set_state(self, state: str) -> None:
+        self._state = state
+
+    def start(self, output_dir: str) -> None:
+        """开始处理。返回 False 表示开不了 (比如没装 OpenCV)。"""
+        if self._state == 'running':
+            return False
+        import video_poster as vp  # noqa: PLC0415
+
+        if not vp.opencv_available():
+            QMessageBox.warning(
+                self, '缺少 OpenCV',
+                '「人物海报」需要 OpenCV。\n\n'
+                '请安装:\n'
+                '  pip install "opencv-contrib-python-headless>=4.8,<5"\n\n'
+                '注意必须是 4.x —— OpenCV 5 移除了人脸检测相关的部分功能。')
+            return False
+        if not vp.yunet_model_available():
+            QMessageBox.warning(
+                self, '缺少模型',
+                f'找不到人脸检测模型:\n{vp.yunet_model_path()}\n\n'
+                '请重新构建 (build.bat) —— 模型会被打进 exe。')
+            return False
+
+        self._output_dir = output_dir
+        self._results.clear()
+        self._failed.clear()
+        self._cancel.clear()
+        self._state = 'running'
+        self._queue = queue.Queue(maxsize=20)
+        for labels in self._preview_labels:
+            for lbl in labels:
+                lbl.setText('…')
+                lbl.setPixmap(QPixmap())
+        self._thread = threading.Thread(
+            target=self._run, daemon=True,
+            args=(self._output_dir, self.limit_spin.value(),
+                  self.sample_spin.value(), self._queue, self._cancel))
+        self._thread.start()
+        return True
+
+    def _run(self, output_dir, limit, sample_fps, q, cancel_event) -> None:
+        """后台线程 —— 只往队列里放**磁盘路径**, QPixmap 留给主线程。"""
+        # ⚠️ 建目录**必须走主窗口的那个口子** —— 全项目只有 4 个地方能建
+        #    目录 (ensure_snapshot_dir / ensure_poster_dir / _move_files /
+        #    _on_download), 扫描和浏览阶段一个都不许建 (产品文档 §6 #10)。
+        try:
+            self._dialog._main.ensure_poster_dir(output_dir)
+        except (OSError, ValueError, AttributeError) as exc:
+            q.put(('best_failed', (-1, str(exc))))
+            q.put(('best_done', (0, len(self._files), True)))
+            return
+        _best_frames_worker(self._files, output_dir, cancel_event, q,
+                            limit_per_video=limit, sample_fps=sample_fps)
+
+    def cancel(self) -> None:
+        self._cancel.set()
+
+    def handle_message(self, msg) -> bool:
+        """处理一条 worker 消息。返回 True 表示这条被消费了。"""
+        kind = msg[0]
+        if kind == 'best_progress':
+            done, total, name = msg[1]
+            self._dialog._on_poster_progress(done, total, name)
+            return True
+        if kind == 'best_result':
+            row, paths, scores = msg[1]
+            self._results[row] = list(zip(paths, scores))
+            self._paint_row(row)
+            return True
+        if kind == 'best_failed':
+            row, reason = msg[1]
+            if row >= 0:
+                self._failed[row] = reason
+                labels = self._preview_labels[row]
+                for lbl in labels:
+                    lbl.setText('无')
+            else:
+                self._dialog._on_poster_error(reason)
+            return True
+        if kind == 'best_done':
+            done, total, cancelled = msg[1]
+            self._state = 'done'
+            self._dialog._on_poster_done(done, total, cancelled)
+            return True
+        return False
+
+    def _paint_row(self, row: int) -> None:
+        """把某个视频的结果贴到预览区。"""
+        labels = self._preview_labels[row]
+        items = self._results.get(row, [])
+        for i, lbl in enumerate(labels):
+            if i < len(items):
+                path, score = items[i]
+                pix = QPixmap(path)
+                if not pix.isNull():
+                    scaled = pix.scaledToWidth(self.PREVIEW_W,
+                                               Qt.SmoothTransformation)
+                    lbl.setPixmap(scaled)
+                    lbl.setToolTip(
+                        f'{os.path.basename(path)}\n评分 {score * 100:.1f}')
+                else:
+                    lbl.setText('读不出')
+            else:
+                lbl.setText('…')
+                lbl.setPixmap(QPixmap())
+
+    def enlarge(self, row: int, index: int) -> None:
+        """点击预览 → 放大看原图 (从磁盘重读)。"""
+        items = self._results.get(row, [])
+        if index >= len(items):
+            return
+        path, score = items[index]
+        dlg = EnlargeDialog(self, path,
+                             f'{os.path.basename(path)}  评分 {score * 100:.1f}')
+        dlg.exec()
+
+
 class SnapshotDialog(QDialog):
     """定点截图弹窗 (模态)。
 
@@ -1258,6 +1651,10 @@ class SnapshotDialog(QDialog):
         self._existing_cancel = threading.Event()
         self._existing_queue: queue.Queue = queue.Queue(maxsize=20)
         self._existing_thread = None
+        # 「人物海报」模式 (2026-12-02) —— 和定点截图**共用这个弹窗**。
+        # _poster_mode = 'snapshot' (默认) | 'poster'
+        self._poster_mode = 'snapshot'
+        self._poster_panel: PosterPanel | None = None
 
         self.setWindowTitle('定点截图')
         self.setModal(True)
@@ -1308,13 +1705,30 @@ class SnapshotDialog(QDialog):
         self.clear_btn.clicked.connect(self._on_clear_snapshots)
         self.clear_btn.setEnabled(False)
         row1.addWidget(self.clear_btn)
+        # 「人物海报」(2026-12-02): 切到「自动挑出含主要人物、画面干净、
+        # 有美感的画面」的模式。**和定点截图共用这个弹窗** —— 视频列表
+        # 是同一份, 切换模式不用重新选文件。
+        self.poster_btn = QPushButton('人物海报')
+        self.poster_btn.setToolTip(
+            '自动挑出含主要人物、画面干净、有美感的画面 (每个视频 1-3 张)')
+        self.poster_btn.clicked.connect(self._on_poster_mode)
+        row1.addWidget(self.poster_btn)
         self.action_btn = QPushButton('开始截图')
         self.action_btn.clicked.connect(self._on_action_btn)
         row1.addWidget(self.action_btn)
+        # 「开始精选」—— 只在「人物海报」模式出现 (和「开始截图」互斥)
+        self.poster_action_btn = QPushButton('开始精选')
+        self.poster_action_btn.clicked.connect(self._on_poster_action)
+        self.poster_action_btn.setVisible(False)
+        row1.addWidget(self.poster_action_btn)
         root.addLayout(row1)
 
         # === 第二行: 时间点输入 ===
-        row2 = QHBoxLayout()
+        # ⚠️ 整行装在一个 **QWidget 容器**里 —— layout 本身没有 setVisible,
+        #    切到「人物海报」模式时要把这一整行藏起来 (layout 做不到)。
+        self._tp_container = QWidget()
+        row2 = QHBoxLayout(self._tp_container)
+        row2.setContentsMargins(0, 0, 0, 0)
         row2.addWidget(QLabel('时间点:'))
         # 入口装在自己的 layout 里 —— 新增的入口总是排在「+」按钮前面
         self._tp_layout = QHBoxLayout()
@@ -1339,12 +1753,15 @@ class SnapshotDialog(QDialog):
             lambda: self._add_time_token_entry('00:00:00:00', '逆'))
         self.add_btn.setMenu(add_menu)
         row2.addWidget(self.add_btn)
-        root.addLayout(row2)
+        root.addWidget(self._tp_container)
         self._tp_groups: list[TimePointGroup] = []
         for tok, kind in zip(self._tokens, self._kinds):
             self._add_time_token_entry(tok, kind)
 
-        # === 中间: 网格 ===
+        # === 中间: 网格 (定点截图模式) / 海报面板 (人物海报模式) ===
+        #
+        # 两个面板**轮流显示** —— 用 QStackedWidget 切, 位置不动。
+        self.stack = QStackedWidget()
         self.model = SnapshotGridModel(self._files, self)
         self.delegate = SnapshotDelegate(self)
         self.view = QTableView()
@@ -1358,7 +1775,12 @@ class SnapshotDialog(QDialog):
         # _paint_pixmap 把 320x180 的缩略图等比缩到 53x30 显示 (1/6 大小)。
         # 网格的行 = 文件, 每行含序号/标题/各时间点格 → 行高对所有列生效。
         self.view.verticalHeader().setDefaultSectionSize(SNAPSHOT_ROW_H)
-        root.addWidget(self.view, 1)
+        self.stack.addWidget(self.view)
+        # 海报面板 (2026-12-02) —— 构造**不建目录**, 只记默认路径
+        self._poster_panel = PosterPanel(
+            self, self._files, self._poster_default_dir(), dialog=self)
+        self.stack.addWidget(self._poster_panel)
+        root.addWidget(self.stack, 1)
 
         # === 底部: 状态文字 + 进度条 ===
         row3 = QVBoxLayout()
@@ -1386,6 +1808,82 @@ class SnapshotDialog(QDialog):
         for c in range(len(self.model.time_tokens)):
             header.setSectionResizeMode(c + 2, QHeaderView.Fixed)
             self.view.setColumnWidth(c + 2, SNAPSHOT_CELL_W)
+
+    # ---- 人物海报模式 (2026-12-02) ----
+
+    def _poster_default_dir(self) -> str:
+        """海报的默认输出目录 = 截图目录的同级 `poster` 目录。
+
+        截图地址是 `<父目录>\\snapshot` → 海报是 `<父目录>\\poster`。
+        """
+        import video_poster as vp  # noqa: PLC0415
+        parent = self._output_dir
+        for _ in range(2):
+            parent = os.path.dirname(parent.rstrip('\\/'))
+        return vp.poster_dest_for(parent) if parent else self._output_dir
+
+    def _on_poster_mode(self) -> None:
+        """点「人物海报」→ 切到海报模式 (再点一次切回来)。"""
+        if self._poster_mode == 'poster':
+            self._poster_mode = 'snapshot'
+            self.stack.setCurrentIndex(0)
+            self.setWindowTitle('定点截图')
+            self.poster_btn.setText('人物海报')
+            self.action_btn.setText('开始截图')
+            self.action_btn.setVisible(True)
+            self.poster_action_btn.setVisible(False)
+            self._tp_container.setVisible(True)
+            self.status_label.setText('就绪 — 点「开始截图」开始')
+            return
+
+        self._poster_mode = 'poster'
+        self.stack.setCurrentIndex(1)
+        self.setWindowTitle('人物海报')
+        self.poster_btn.setText('返回定点截图')
+        self.action_btn.setVisible(False)
+        self.poster_action_btn.setVisible(True)
+        self._tp_container.setVisible(False)
+        self.status_label.setText('就绪 — 点「开始精选」开始')
+        self.progress.setRange(0, max(len(self._files), 1))
+
+    def _on_poster_action(self) -> None:
+        """点「开始精选」。"""
+        panel = self._poster_panel
+        if panel is None:
+            return
+        if panel._state == 'running':
+            panel.cancel()
+            self.status_label.setText('正在停止…')
+            return
+        out_dir = panel.output_edit.text().strip()
+        if not out_dir:
+            QMessageBox.warning(self, '缺少输出地址', '请先选一个输出目录。')
+            return
+        if panel.start(out_dir):
+            self.status_label.setText('正在分析…')
+            self.progress.setRange(0, max(len(self._files), 1))
+            self.progress.setValue(0)
+
+    def _on_poster_progress(self, done: int, total: int, name: str) -> None:
+        self.progress.setValue(done)
+        self.status_label.setText(f'正在处理 {done}/{total} ({name})')
+
+    def _on_poster_done(self, done: int, total: int, cancelled: bool) -> None:
+        panel = self._poster_panel
+        n = sum(len(v) for v in panel._results.values()) if panel else 0
+        if cancelled:
+            self.status_label.setText(f'已停止（处理了 {done}/{total}，产出 {n} 张）')
+        else:
+            self.status_label.setText(f'精选完成：处理 {total} 个视频，产出 {n} 张')
+
+    def _on_poster_error(self, reason: str) -> None:
+        QMessageBox.warning(self, '人物海报出错', reason)
+
+    def _on_poster_cell_clicked(self, row: int, index: int) -> None:
+        """点预览 → 放大。"""
+        panel = self._poster_panel
+        if panel is not None:
+            panel.enlarge(row, index)
 
     @property
     def _tp_entries(self) -> list[TimeTokenEdit]:
@@ -1831,6 +2329,18 @@ class SnapshotDialog(QDialog):
                     self._handle_existing_message(msg_type, payload)
                     if msg_type == 'existing_done':
                         return
+            except queue.Empty:
+                pass
+        # 「人物海报」的后台线程 —— 第三条队列
+        panel = self._poster_panel
+        if panel is not None and panel._state == 'running':
+            try:
+                while True:
+                    msg_type, payload = panel._queue.get_nowait()
+                    if self._closed:
+                        return
+                    if not panel.handle_message((msg_type, payload)):
+                        break
             except queue.Empty:
                 pass
 
@@ -3288,6 +3798,19 @@ class MainWindow(QMainWindow):
         target = (self.snapshot_dest if path is None else path).strip()
         if not target:
             raise ValueError('请先设置截图地址。')
+        os.makedirs(target, exist_ok=True)
+        return target
+
+    def ensure_poster_dir(self, path: str | None = None) -> str:
+        """海报目录**按需创建** —— 真要往里写 PNG 时才建 (2026-12-02)。
+
+        和 `ensure_snapshot_dir` 同一个规矩: **扫描 / 浏览阶段一个目录都
+        不许建**。海报目录是第**四**个合法的建目录口子
+        (前三个: ensure_snapshot_dir / _move_files / _on_download)。
+        """
+        target = (path or '').strip()
+        if not target:
+            raise ValueError('请先设置海报地址。')
         os.makedirs(target, exist_ok=True)
         return target
 

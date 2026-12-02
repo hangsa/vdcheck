@@ -997,12 +997,18 @@ def _run() -> int:
     owners = module_makedirs_owners()
     # 2026-11-04 加了「下载海报」: 海报目录在**点「开始下载」时**才建 ——
     # 跟截图地址、迁移地址同一个「按需创建」的规矩, 所以它是第三个口子。
-    check("只有 ensure_snapshot_dir / _move_files / _on_download 会建目录",
+    # 2026-12-02 加了「人物海报」: 海报目录同样是**点「开始精选」才建** ——
+    # 规矩一样, 所以它是第四个口子 (ensure_poster_dir)。
+    check("只有 ensure_snapshot_dir / ensure_poster_dir / _move_files / _on_download 会建目录",
           sorted(f for _cls, f in owners)
-          == ['_move_files', '_on_download', 'ensure_snapshot_dir'],
+          == ['_move_files', '_on_download', 'ensure_poster_dir',
+              'ensure_snapshot_dir'],
           f"got={sorted(owners)}")
     check("海报目录是下载时才建的 (PosterDialog._on_download)",
           ('PosterDialog', '_on_download') in owners,
+          f"got={sorted(owners)}")
+    check("人物海报目录是「开始精选」时才建的 (MainWindow.ensure_poster_dir)",
+          ('MainWindow', 'ensure_poster_dir') in owners,
           f"got={sorted(owners)}")
 
     print()
