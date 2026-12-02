@@ -72,11 +72,29 @@ echo.
 
 :: 安装依赖
 echo [2/4] 安装依赖...
+REM 「人物海报」功能需要 OpenCV (2026-12-02):
+REM   · 必须是 **contrib** 版 —— 主包没有 TrackerKCF (跟踪「出现时间长」用)
+REM   · 必须 **<5** —— OpenCV 5.1.0 删掉了 CascadeClassifier 和内置 Haar xml
+REM   · 装不上也不该让构建失败 —— 「人物海报」会提示缺 OpenCV, 其余功能照常
 pip install PySide6 pyinstaller -q
 if errorlevel 1 (
     echo [错误] 依赖安装失败
     pause
     exit /b 1
+)
+pip install "opencv-contrib-python-headless>=4.8,<5" -q
+if errorlevel 1 (
+    echo [警告] OpenCV 安装失败 —— 「人物海报」功能将不可用
+    echo        其余功能不受影响。
+    echo.
+)
+
+:: 检查 YuNet 模型 (人物海报用)
+if not exist models\face_detection_yunet_2023mar.onnx (
+    echo [警告] 缺少 models\face_detection_yunet_2023mar.onnx
+    echo        「人物海报」功能将不可用。
+    echo        请从 https://github.com/opencv/opencv_zoo 下载后放到 models\ 目录。
+    echo.
 )
 
 :: 清理旧构建

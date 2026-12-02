@@ -1,6 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 import os
 
+from PyInstaller.utils.hooks import collect_all, collect_data_files
+
 
 def get_ffprobe_data():
     """获取项目中的 ffprobe 目录（包含 exe 和所有 DLL）"""
@@ -10,6 +12,41 @@ def get_ffprobe_data():
     if os.path.exists(ffprobe_dir):
         datas.append((ffprobe_dir, 'ffprobe'))
     return datas
+
+
+def get_models_data():
+    """获取 YuNet 人脸检测模型 (2026-12-02, 「人物海报」功能)。
+
+    模型在 `models/` 下 —— 227KB, **打进 exe**, 用户不用联网下载。
+    运行时用 `sys._MEIPASS/models/...` 找 (和 ffprobe 同一个套路,
+    见 `video_poster.yunet_model_path`)。
+    """
+    datas = []
+    spec_dir = os.path.dirname(os.path.abspath(SPEC))
+    models_dir = os.path.join(spec_dir, 'models')
+    if os.path.exists(models_dir):
+        datas.append((models_dir, 'models'))
+    return datas
+
+
+def get_opencv_data():
+    """OpenCV 的二进制 + 数据文件 (2026-12-02, 「人物海报」功能)。
+
+    ⚠️ cv2 的 `.pyd` 有一堆动态依赖, PyInstaller 的默认钩子**抓不全**
+    —— 必须显式 collect。少一个就是「exe 启动即崩」。
+
+    `cv2` 是**可选**依赖 (没装也不该让打包失败) —— 所以这里 try/except。
+    """
+    datas = []
+    binaries = []
+    try:
+        cv2_datas, cv2_binaries, _ = collect_all('cv2')
+        datas += cv2_datas
+        binaries += cv2_binaries
+    except Exception:
+        # 没装 OpenCV → 「人物海报」功能不可用, 但主程序照常打包
+        pass
+    return datas, binaries
 
 
 # ------------------------------------------------------------------
@@ -100,12 +137,14 @@ PYSIDE6_EXCLUDES = [
 ]
 
 
+_cv2_datas, _cv2_binaries = get_opencv_data()
+
 a = Analysis(
     ['video_checker.py'],
     pathex=[],
-    binaries=[],
-    datas=get_ffprobe_data(),
-    hiddenimports=[],
+    binaries=_cv2_binaries,
+    datas=get_ffprobe_data() + get_models_data() + _cv2_datas,
+    hiddenimports=['video_poster'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
