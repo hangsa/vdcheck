@@ -336,6 +336,89 @@ else:
 
 
 # ---------------------------------------------------------------------------
+section('弹窗 UI: 「人物海报」模式')
+# ---------------------------------------------------------------------------
+from PySide6.QtWidgets import QApplication  # noqa: E402
+
+_app = QApplication.instance() or QApplication([])
+import video_qt  # noqa: E402
+from video_core import VideoInfo  # noqa: E402
+
+
+def make_info(title='测试视频', path='/tmp/a.mp4'):
+    return VideoInfo(
+        rel_path='./a.mp4', title=title, resolution='1920x1080',
+        frame_rate='25.00', bitrate_kbps=30000, bitrate_std=30000,
+        video_codec='h264', audio_codec='aac', audio_channels=2,
+        audio_sample_rate=48000, sample_rate_std=48, duration='00:10:00',
+        file_size='1GB', container_format='mp4', is_passing=True,
+        sample_rate_passing=True, full_path=path, duration_seconds=600.0,
+        frame_rate_fps=25.0)
+
+
+import tempfile  # noqa: E402
+
+_tmp = tempfile.mkdtemp()
+_win = video_qt.MainWindow()
+_dlg = video_qt.SnapshotDialog(_win, [make_info()], _tmp)
+
+check('弹窗里有「人物海报」按钮', hasattr(_dlg, 'poster_btn'))
+check('按钮文案是「人物海报」', _dlg.poster_btn.text() == '人物海报',
+      f"got={_dlg.poster_btn.text()!r}")
+check('有「开始精选」按钮', hasattr(_dlg, 'poster_action_btn'))
+# ⚠️ 用 isVisibleTo(父) 而不是 isVisible() —— 后者对**没显示的窗口**
+#    一律返回 False (整个祖先链不可见), 断言就失去意义了。
+check('「开始精选」默认藏着 (还没进海报模式)',
+      not _dlg.poster_action_btn.isVisibleTo(_dlg))
+check('有海报面板', _dlg._poster_panel is not None)
+check('面板的输出目录默认是 poster 目录',
+      _dlg._poster_panel.output_edit.text().replace('\\', '/')
+      .endswith('/poster'),
+      f"got={_dlg._poster_panel.output_edit.text()!r}")
+check('面板参数: 最多 3 张 (默认)', _dlg._poster_panel.limit_spin.value() == 3)
+check('面板参数: 采样 2 帧/秒 (默认)',
+      abs(_dlg._poster_panel.sample_spin.value() - 2.0) < 1e-9)
+
+# --- 切模式 ---
+check('初始是定点截图模式', _dlg._poster_mode == 'snapshot')
+_dlg._on_poster_mode()
+check('切到海报模式', _dlg._poster_mode == 'poster')
+check('窗口标题变成「人物海报」', _dlg.windowTitle() == '人物海报',
+      f"got={_dlg.windowTitle()!r}")
+check('按钮文案变成「返回定点截图」',
+      _dlg.poster_btn.text() == '返回定点截图',
+      f"got={_dlg.poster_btn.text()!r}")
+check('stack 切到海报面板', _dlg.stack.currentIndex() == 1)
+check('时间点那行藏起来了',
+      not _dlg._tp_container.isVisibleTo(_dlg))
+check('「开始精选」露出来了',
+      _dlg.poster_action_btn.isVisibleTo(_dlg))
+check('「开始截图」藏起来了',
+      not _dlg.action_btn.isVisibleTo(_dlg))
+
+_dlg._on_poster_mode()
+check('切回定点截图模式', _dlg._poster_mode == 'snapshot')
+check('窗口标题回到「定点截图」', _dlg.windowTitle() == '定点截图')
+check('时间点那行回来了',
+      _dlg._tp_container.isVisibleTo(_dlg))
+check('「开始精选」又藏了',
+      not _dlg.poster_action_btn.isVisibleTo(_dlg))
+check('「开始截图」又出来了',
+      _dlg.action_btn.isVisibleTo(_dlg))
+
+# --- 建目录的规矩 ---
+_main2 = video_qt.MainWindow()
+_check_dir = os.path.join(_tmp, 'poster_dir')
+check('海报目录默认**不存在** (按需创建)', not os.path.exists(_check_dir))
+_main2.ensure_poster_dir(_check_dir)
+check('ensure_poster_dir 能建目录', os.path.exists(_check_dir))
+
+_dlg.close()
+_win.close()
+_main2.close()
+
+
+# ---------------------------------------------------------------------------
 print(f'\n{"=" * 60}')
 if FAILED:
     print(f'✗ {FAILED} 条断言失败 ({PASSED} 条通过)')
