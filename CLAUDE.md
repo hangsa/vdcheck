@@ -32,7 +32,7 @@ There is no equivalent macOS/Linux build script — `build.bat` is Windows-only 
 
 `video_checker.spec` packs the `ffprobe/` directory via `get_ffprobe_data()`, the **`models/` directory** (the YuNet face model) via `get_models_data()`, and OpenCV via `get_opencv_data()` (`collect_all('cv2')` — cv2's dynamic deps are **not** fully caught by PyInstaller's default hooks; one missing `.dll` = the exe crashes on startup). It also declares a `PYSIDE6_EXCLUDES` list of PySide6 modules the app doesn't use.
 
-`build.bat` installs `opencv-contrib-python-headless>=4.8,<5` (the **contrib** package — the main one has no `TrackerKCF`; and **<5** — OpenCV 5 removed `CascadeClassifier` and the bundled Haar XMLs). A failed OpenCV install **must not** fail the build: 「人物海报」 then shows a 「需要 OpenCV」 box and everything else works. The excludes were verified against the *link-time* dependency graph (`otool -L`): `QtWidgets` links only `QtCore` + `QtGui` — **not** `QtNetwork`. What the excludes actually buy: `QtNetwork`'s extension module and its `tls` / `networkinformation` plugin families (OpenSSL backends) drop out of the bundle. The Qt C++ frameworks that survive (e.g. `QtSvg`, `QtQml`) come in via **plugins**, which Python-module excludes cannot remove.
+`build.bat` installs `opencv-contrib-python-headless>=4.8,<5` (the **contrib** package; and **<5** — OpenCV 5 removed `CascadeClassifier` and the bundled Haar XMLs). ⚠️ The *contrib* justification is **stale** (2026-12-04): it was "the main package has no `TrackerKCF`", but the implementation **never calls an OpenCV tracker** — the 「出现时间最长」 statistic comes from geometric track merging (`should_merge_tracks`), not from `TrackerKCF`. contrib is a superset, so installing it still works; the **`<5`** constraint is the real one (the Haar fallback needs `CascadeClassifier` + `cv2/data/*.xml`). A failed OpenCV install **must not** fail the build: 「人物海报」 then shows a 「需要 OpenCV」 box and everything else works. The excludes were verified against the *link-time* dependency graph (`otool -L`): `QtWidgets` links only `QtCore` + `QtGui` — **not** `QtNetwork`. What the excludes actually buy: `QtNetwork`'s extension module and its `tls` / `networkinformation` plugin families (OpenSSL backends) drop out of the bundle. The Qt C++ frameworks that survive (e.g. `QtSvg`, `QtQml`) come in via **plugins**, which Python-module excludes cannot remove.
 
 ## Testing
 
@@ -263,7 +263,11 @@ video, **original resolution**.
   - The model is found via `sys._MEIPASS/models/…` — the **same pattern** as
     `ffprobe/` (see `video_poster.yunet_model_path`).
 - **Dependency**: `opencv-contrib-python-headless>=4.8,<5`
-  - ⚠️ **contrib** — the main package has **no** `TrackerKCF` (needed for tracking).
+  - ⚠️ **contrib** — the main package has **no** `TrackerKCF`. ⚠️ But that reason
+    is **stale** (2026-12-04): the implementation **never calls an OpenCV
+    tracker** — 「出现时间最长」 comes from geometric track merging, not from
+    `TrackerKCF`. contrib is a superset (installing it is still fine); the
+    **`<5`** constraint below is the one that actually bites.
   - ⚠️ **<5** — OpenCV 5.1.0 **removed** `CascadeClassifier` and the bundled
     Haar XMLs (`cv2/data/` is empty).
   - OpenCV is **optional**: without it the GUI still starts and 「人物海报」
@@ -277,6 +281,39 @@ video, **original resolution**.
   that name already belongs to the 「下载海报」download worker, and a collision
   silently calls the wrong function. The message prefixes are `best_*` for the
   same reason (`poster_done` also collided).
+- **Sampling is STREAMED, not slurped** (2026-12-04) — `iter_sampled_frames`
+  reads ffmpeg's pipe **chunk by chunk** and splits frames on the JPEG EOI
+  marker (`\xff\xd9` — JPEG byte-stuffs `0xFF` inside the scan, so `FFD9` can
+  only occur at a frame's end).
+  - ⚠️ The old code did `buf = proc.stdout.read()` — **the whole sample stream
+    in memory at once**: 1080p ≈ **0.4 GB/hour**, 4K ≈ **1.8 GB/hour**
+    (measured: ~50–60 KB per sampled frame at 2 fps → 7200 frames/hour), and
+    that was **per worker thread**. Now the peak is **one frame** and does
+    **not grow with the video's length** (asserted: 3× longer video → same peak).
+  - `_STREAM_CHUNK = 64 KB` — the peak-memory / syscall-count compromise.
+  - The consumer may stop early (break / exception) → the pipe is closed →
+    ffmpeg dies on EPIPE; `proc.wait(timeout=10)` then `kill()` as a backstop.
+  - A broken file now raises `RuntimeError('ffmpeg 读取失败 (返回码 N)')`
+    instead of silently yielding zero frames.
+- **Preview slots follow 「每视频最多」** (2026-12-04) — the slot count used to
+  be **hard-coded to 3** while the spin box allowed 1–5 → the 4th/5th poster
+  landed on disk but was **invisible and unclickable**. `_set_slot_count()`
+  now adds/removes the `QLabel`s (and the layout entries) to match.
+  - The two spin boxes are **disabled while running** — the worker captured
+    their values at start, so changing them mid-run would desync the display
+    from what was actually produced.
+- **Default output dir is a SIBLING of `snapshot`** (2026-12-04) — the code
+  stripped **two** path components instead of one → the poster dir landed one
+  level **above** the scanned folder. `strip_last_component()` (in `video_qt`)
+  removes exactly one component and accepts **both** `/` and `\` (so a
+  win32-style path also works when the app is driven on macOS).
+- **Parallel width**: `POSTER_PARALLEL` = `max(2, min(8, cpu-2))` (「人物海报」)
+  vs `DOWNLOAD_PARALLEL` = 3 (「下载海报」). ⚠️ They **used to share the name**
+  `POSTER_PARALLEL` — the later definition won, so 「人物海报」 silently ran at
+  3 instead of the intended per-core width. Two features, two names.
+- **Failure messages are distinguishable** (2026-12-04) — 「没有找到合适的人物
+  画面」 (no usable frame) vs 「原图写不出来 (检查输出目录)」 (a frame was
+  picked but the PNG could not be written).
 
 **Poster dialog** — `PosterDialog(QDialog)`, opened from the main window's 下载海报 button (**the button is hidden as of 2026-11-28 — the entry is closed, the code is kept**). It reads a **spreadsheet of poster links** and downloads the images; it is **independent of the video scan** (no `video_results` needed).
 - **Modeless** (`setModal(False)` + `show()`, not `exec()`): 「下载海报」and 「视频检测」are two **separate features** that merely share the main window. With the poster dialog open the main window still scans, sorts and moves files. The main window keeps the dialog in `self._poster_dialog` (a modeless dialog must be referenced or Python GC takes it away) and re-raises the existing one instead of opening a second. `finished(int)` → `_on_poster_dialog_finished(result=0)` — the slot **must** accept the int, or PySide raises and the reference is never cleared.
