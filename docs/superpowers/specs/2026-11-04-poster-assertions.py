@@ -707,8 +707,11 @@ def test_parallel_download():
     section('并行下载 (3 张同时)')
     import queue as _queue
     import threading
-    check('并行度是 3', video_qt.POSTER_PARALLEL == 3,
-          f"got={video_qt.POSTER_PARALLEL}")
+    # ⚠️ 这个功能的并行度常量叫 `DOWNLOAD_PARALLEL` (2026-12-04 改名) ——
+    #    以前它叫 `POSTER_PARALLEL`, 和「人物海报」的同名 → 后定义的赢,
+    #    「人物海报」的并行度被悄悄改成了 3。
+    check('并行度是 3', video_qt.DOWNLOAD_PARALLEL == 3,
+          f"got={video_qt.DOWNLOAD_PARALLEL}")
 
     out = mkdtemp()
     jobs = [('http://x.test/1.jpg', 'p1'),
