@@ -66,6 +66,18 @@ COMPOSITION_CENTER = (0.5, 0.45)
 #: 竖屏视频的中心点略高 (人脸通常在偏上)
 COMPOSITION_CENTER_PORTRAIT = (0.5, 0.42)
 
+#: 从 ffmpeg 管道里一次读多少字节 (2026-12-04)
+#:
+#: 帧与帧之间靠 JPEG 的 EOI 标记 (`\xff\xd9`) 切分 —— JPEG 的熵编码段里
+#: 遇到 0xFF 会做字节填充, 所以 FFD9 **只可能**出现在一帧的结尾, 切分是安全的。
+#:
+#: 64 KB 是「峰值内存」和「系统调用次数」的折中: 峰值 ≈ 读取块 + 一帧,
+#: **不随视频变长而涨** (整段读的话, 峰值 = 整个采样流)。
+_STREAM_CHUNK = 64 * 1024
+
+#: 单帧 JPEG 的体积上限 —— 超过这个数还找不到 FFD9, 说明流坏了 (不是帧大)
+_MAX_FRAME_BYTES = 32 * 1024 * 1024
+
 
 # ---------------------------------------------------------------------------
 # OpenCV 的加载 —— 必须是**惰性**的, 而且失败不能炸 import
@@ -564,8 +576,17 @@ def iter_sampled_frames(video_path: str, sample_fps: float = 2.0):
     快得多。而且 ffmpeg 的 seek 精度比 OpenCV 的 VideoCapture 好。
 
     ⚠️ 用 JPEG 走管道而不是 PNG —— 同样的画质下快得多, 管道也小。
+
+    ⚠️ **流式**读 (2026-12-04): 管道**边下边解**, 不再把整段采样流一次性
+    `read()` 进内存。
+
+    以前那个整段读的写法, 内存里常驻的是**整个视频的采样流**:
+    一小时 1080p 约 **0.4 GB**、4K 约 **1.8 GB** (实测: 采样帧约
+    50~60 KB/帧, 2 fps → 7200 帧/小时)。并行几个 worker 就直接爆内存。
+    现在内存里最多只有**一帧**。
     """
     import numpy as np  # noqa: PLC0415
+    import cv2  # noqa: PLC0415
 
     cmd = [
         ffmpeg_path(), '-v', 'quiet',
@@ -575,30 +596,47 @@ def iter_sampled_frames(video_path: str, sample_fps: float = 2.0):
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL)
+    # `read1` = 有多少读多少 (不等到凑满 buf); 老版本没有 read1 就退回 read
+    reader = proc.stdout
+    read_chunk = getattr(reader, 'read1', reader.read)
+
+    index = 0
+    buf = bytearray()
     try:
-        buf = proc.stdout.read()
+        while True:
+            chunk = read_chunk(_STREAM_CHUNK)
+            if not chunk:
+                break
+            buf += chunk
+            # 管道里可能一次来了好几帧 —— 全部切出来
+            while True:
+                j = buf.find(b'\xff\xd9')
+                if j < 0:
+                    break
+                frame = bytes(buf[:j + 2])
+                del buf[:j + 2]
+                img = cv2.imdecode(np.frombuffer(frame, np.uint8),
+                                   cv2.IMREAD_COLOR)
+                if img is not None:
+                    yield index, index / sample_fps, img
+                    index += 1
+            if len(buf) > _MAX_FRAME_BYTES:
+                raise RuntimeError('ffmpeg 采样流异常 (超过 32MB 仍找不到帧尾)')
     finally:
+        # 消费者中途退出 (break / 抛异常) → 关管道, ffmpeg 收到 EPIPE 就退出
         try:
             proc.stdout.close()
         except Exception:
             pass
-        proc.wait()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
 
-    import cv2  # noqa: PLC0415
-
-    data = buf
-    i = 0
-    index = 0
-    while i < len(data):
-        j = data.find(b'\xff\xd9', i)
-        if j < 0:
-            break
-        img = cv2.imdecode(np.frombuffer(data[i:j + 2], np.uint8),
-                           cv2.IMREAD_COLOR)
-        if img is not None:
-            yield index, index / sample_fps, img
-            index += 1
-        i = j + 2
+    if index == 0 and proc.returncode not in (0, None):
+        raise RuntimeError(f'ffmpeg 读取失败 (返回码 {proc.returncode}): '
+                           f'{video_path}')
 
 
 def analyze_video(video_path: str, sample_fps: float = 2.0,

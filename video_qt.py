@@ -512,6 +512,14 @@ _GPU_FAIL_THRESHOLD = 3
 # 路数比抽帧多 (4 → 8): 因为每个任务的粒度是「一整个视频」而不是「一格」,
 # 任务之间的时间跨度大得多, 队列不容易断流; 而且海报只处理「检测结果里
 # 的视频」, 数量通常比格子数少, 开太多反而有大量线程在等 I/O。
+#
+# ⚠️ 这个名字**只能**属于「人物海报」 (2026-12-04): 「下载海报」那个
+#    功能的并行度叫 `DOWNLOAD_PARALLEL` —— 同名的话后定义的会把这里
+#    悄悄改成 3, 并行度少一半还不报错。
+#
+# 内存前提 (2026-12-04): 采样流改成**流式**读之后 (见
+# `video_poster.iter_sampled_frames`), 每个 worker 常驻的只有**一帧**,
+# 不再是整个视频的采样流 (小时级 4K 素材原来要 1.8 GB/worker)。
 POSTER_PARALLEL = max(2, min(8, (os.cpu_count() or 2) - 2))
 
 # 自定义 role: 把单元格的抽帧状态递给 delegate (画面由 delegate 画)。
@@ -1262,8 +1270,12 @@ def _best_frames_worker(files, output_dir, cancel_event, result_queue,
 
         if paths:
             result_queue.put(('best_result', (r, paths, scores)))
-        else:
+        elif not picked:
             result_queue.put(('best_failed', (r, '没有找到合适的人物画面')))
+        else:
+            # 有候选帧但**原图写不出来** (目录不存在/没权限/磁盘满) ——
+            # 这跟「画面里没有人物」是两回事, 别混成一句话 (2026-12-04)。
+            result_queue.put(('best_failed', (r, '原图写不出来 (检查输出目录)')))
         with lock:
             state['done'] += 1
             done = state['done']
@@ -1360,6 +1372,26 @@ def _existing_worker(files, output_dir, cancel_event, result_queue):
     result_queue.put(('existing_done', (matched, len(snaps), len(tokens))))
 
 
+def strip_last_component(path: str) -> str:
+    """去掉路径的**最后一段**, 返回它的上级目录 (没有上级 → 返回 '')。
+
+    ⚠️ 用 `os.path.dirname` 不行: 它只认**本平台**的分隔符 —— 在 macOS
+    上 `os.path.dirname('D:\\\\x\\\\snapshot')` 返回 '' (不认反斜杠),
+    而这个路径恰恰是 win32 上 `snapshot_dest_for` 生成的。所以这里
+    **两种分隔符都认**, 跨平台都对。
+
+    'D:\\\\x\\\\snapshot' → 'D:\\\\x'
+    '/a/b/snapshot'     → '/a/b'
+    'snapshot'          → ''      (本来就没有上级)
+    """
+    trimmed = path.rstrip('/\\')
+    for sep in ('/', '\\'):
+        idx = trimmed.rfind(sep)
+        if idx >= 0:
+            return trimmed[:idx]
+    return ''
+
+
 class PosterPanel(QWidget):
     """「人物海报」模式的面板 —— 装在定点截图弹窗里 (2026-12-02)。
 
@@ -1440,6 +1472,7 @@ class PosterPanel(QWidget):
         root.addWidget(scroll, 1)
 
         # 每个视频一行
+        self._preview_rows: list[QHBoxLayout] = []
         for idx, info in enumerate(self._files):
             line = QHBoxLayout()
             title = QLabel(info.title)
@@ -1447,19 +1480,39 @@ class PosterPanel(QWidget):
             title.setMaximumWidth(260)
             title.setToolTip(info.full_path)
             line.addWidget(title)
-            labels: list[QLabel] = []
-            for slot in range(3):
-                lbl = QLabel('…')
-                lbl.setFixedSize(self.PREVIEW_W, 180)
-                lbl.setAlignment(Qt.AlignCenter)
-                lbl.setStyleSheet('QLabel { background: #2a2a2a; color: #888; }')
-                # 点击 → 放大 (和定点截图的格子一个交互)
-                lbl.mousePressEvent = self._make_click_handler(idx, slot)
-                line.addWidget(lbl)
-                labels.append(lbl)
-            self._preview_labels.append(labels)
+            self._preview_rows.append(line)
+            self._preview_labels.append([])
             self.preview_box.addLayout(line)
         self.preview_box.addStretch(1)
+        # 预览格的数量**跟着「每视频最多」走** (2026-12-04) —— 以前固定
+        # 3 格, 但那个参数允许到 5 → 第 4/5 张写到磁盘却看不见、点不到。
+        self._set_slot_count(self.limit_spin.value())
+        self.limit_spin.valueChanged.connect(self._set_slot_count)
+
+    def _make_slot(self, row: int, slot: int) -> QLabel:
+        """造一个预览格 (缩略图 + 点击放大)。"""
+        lbl = QLabel('…')
+        lbl.setFixedSize(self.PREVIEW_W, 180)
+        lbl.setAlignment(Qt.AlignCenter)
+        lbl.setStyleSheet('QLabel { background: #2a2a2a; color: #888; }')
+        # 点击 → 放大 (和定点截图的格子一个交互)
+        lbl.mousePressEvent = self._make_click_handler(row, slot)
+        return lbl
+
+    def _set_slot_count(self, count: int) -> None:
+        """把每行的预览格数量调成 `count` (多了删、少了补)。"""
+        for row, (line, labels) in enumerate(
+                zip(self._preview_rows, self._preview_labels)):
+            while len(labels) < count:
+                lbl = self._make_slot(row, len(labels))
+                line.addWidget(lbl)
+                labels.append(lbl)
+            while len(labels) > count:
+                lbl = labels.pop()
+                line.removeWidget(lbl)
+                lbl.setParent(None)
+                lbl.deleteLater()
+            self._paint_row(row)
 
     def _make_click_handler(self, row: int, index: int):
         """给某个预览格造一个点击处理函数 (闭包记住 row/index)。"""
@@ -1505,6 +1558,10 @@ class PosterPanel(QWidget):
         self._cancel.clear()
         self._state = 'running'
         self._queue = queue.Queue(maxsize=20)
+        # 参数在**开跑那一刻**就定死了 (worker 拿的是快照) → 跑的过程中
+        # 不让改, 免得界面上的格数和实际产出的张数对不上。
+        self.limit_spin.setEnabled(False)
+        self.sample_spin.setEnabled(False)
         for labels in self._preview_labels:
             for lbl in labels:
                 lbl.setText('…')
@@ -1558,6 +1615,8 @@ class PosterPanel(QWidget):
         if kind == 'best_done':
             done, total, cancelled = msg[1]
             self._state = 'done'
+            self.limit_spin.setEnabled(True)
+            self.sample_spin.setEnabled(True)
             self._dialog._on_poster_done(done, total, cancelled)
             return True
         return False
@@ -1814,12 +1873,15 @@ class SnapshotDialog(QDialog):
     def _poster_default_dir(self) -> str:
         """海报的默认输出目录 = 截图目录的同级 `poster` 目录。
 
-        截图地址是 `<父目录>\\snapshot` → 海报是 `<父目录>\\poster`。
+        截图地址是 `<父目录>\\snapshot` → 海报是 `<父目录>\\poster`
+        (两者**并列**, 都在 `<父目录>` 下面)。
+
+        ⚠️ 只剥**一层** (2026-12-04): 以前剥了两层 → 落到父目录的**父**
+        目录, 比文档说的高了一层 (`<扫描目录>\\poster` 变成了
+        `<扫描目录的父目录>\\poster`)。
         """
         import video_poster as vp  # noqa: PLC0415
-        parent = self._output_dir
-        for _ in range(2):
-            parent = os.path.dirname(parent.rstrip('\\/'))
+        parent = strip_last_component(self._output_dir)
         return vp.poster_dest_for(parent) if parent else self._output_dir
 
     def _on_poster_mode(self) -> None:
@@ -2700,7 +2762,11 @@ class PosterPreviewDelegate(TruncatingDelegate):
 
 # 海报下载的**并行度** (2026-11-04 用户要求): 3 张同时下。
 # 串行下 100 张要 100 个来回, 并行 3 张就是三分之一的时间。
-POSTER_PARALLEL = 3
+#
+# ⚠️ 名字**不能**叫 `POSTER_PARALLEL` (2026-12-04): 那个名字属于「人物
+# 海报」 (见文件前面的定义)。同名 → 后定义的赢 → 「人物海报」的并行度
+# 被悄悄改成 3 (本来是按核数算的)。两个完全不同的功能, 两个名字。
+DOWNLOAD_PARALLEL = 3
 
 
 def _poster_worker(jobs, output_dir, cancel_event, pause_event, result_queue):
@@ -2713,7 +2779,7 @@ def _poster_worker(jobs, output_dir, cancel_event, pause_event, result_queue):
     pause_event 没 set = **暂停中** → 不再开始新的下载 (在飞的最多
     3 张下完就停, 不半途掐断); set 回来 = 继续。
 
-    并行的实现: 一个任务队列 + `POSTER_PARALLEL` 条工作线程, 各自
+    并行的实现: 一个任务队列 + `DOWNLOAD_PARALLEL` 条工作线程, 各自
     从队列里取任务。计数用一把锁保护 (三条线程都在加)。
     """
     job_queue: queue.Queue = queue.Queue()
@@ -2769,7 +2835,7 @@ def _poster_worker(jobs, output_dir, cancel_event, pause_event, result_queue):
                 return
 
     threads = [threading.Thread(target=one_worker, daemon=True)
-               for _ in range(min(POSTER_PARALLEL, max(total, 1)))]
+               for _ in range(min(DOWNLOAD_PARALLEL, max(total, 1)))]
     for thread in threads:
         thread.start()
     for thread in threads:
@@ -3149,7 +3215,7 @@ class PosterDialog(QDialog):
         self.download_btn.setEnabled(True)
         self.download_btn.setText('下载中')
         self.status_label.setText(
-            f'准备下载 {len(jobs)} 张海报 ({POSTER_PARALLEL} 张并行)…')
+            f'准备下载 {len(jobs)} 张海报 ({DOWNLOAD_PARALLEL} 张并行)…')
         self._result_queue = queue.Queue(maxsize=20)
         self._worker_thread = threading.Thread(
             target=_poster_worker,
