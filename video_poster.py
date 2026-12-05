@@ -146,6 +146,14 @@ def yunet_model_available() -> bool:
 # 数据结构
 # ---------------------------------------------------------------------------
 
+class AnalysisCancelled(Exception):
+    """分析被中途取消 (用户点了「停止」)。
+
+    ⚠️ **这不是错误** —— 调用方要区别对待: 不算失败、不计入进度计数。
+    (2026-12-05: 以前「停止」在分析期间根本不生效, 得等整个视频分析完)
+    """
+
+
 @dataclass
 class Face:
     """检测到的一张脸。
@@ -337,14 +345,33 @@ def merge_tracks(tracks: list[Track], frame_w: int,
 
     按时间顺序处理: 每条新轨迹尝试并进已有轨迹 (可以链式合并)。
     返回按**总时长**从长到短排好的轨迹。
+
+    ⚠️ **现在跑的是全部有脸的帧** (2026-12-05), 不只是 top 50 的候选 ——
+    所以合并的规模大了一个量级, 这里加了剪枝:
+
+    合并要求两条轨迹的时间间隔 ≤ `gap_seconds`, 而轨迹是**按时间顺序**
+    处理的 → 早就结束的老轨迹**不可能**再合并上, 直接跳过。
+    `recent` 保持与 `merged` 一致的**插入顺序**, 所以「第一个能合并上的」
+    和以前完全一样 —— 语义不变, 只是从 O(n²) 变成 O(n × 最近的几条)。
     """
     if not tracks:
         return []
     ordered = sorted(tracks, key=lambda t: (t.timestamps[0] if t.timestamps else 0.0))
     merged: list[Track] = []
+    recent: list[Track] = []          # 最近还有可能合并上的那些 (merged 的子集)
     for tr in ordered:
+        if not tr.timestamps:
+            # 空轨迹: 保留 (和以前一样), 但不参与合并
+            merged.append(Track(track_id=len(merged), frames=list(tr.frames),
+                                timestamps=list(tr.timestamps),
+                                boxes=list(tr.boxes), total_seconds=0.0))
+            continue
+        first_ts = tr.timestamps[0]
+        # 剪掉「老到不可能合并上」的 (它们的 should_merge_tracks 一定是 False)
+        recent = [m for m in recent
+                  if m.timestamps and (first_ts - m.timestamps[-1]) <= gap_seconds]
         placed = False
-        for m in merged:
+        for m in recent:
             if should_merge_tracks(m, tr, frame_w, gap_seconds):
                 m.frames.extend(tr.frames)
                 m.timestamps.extend(tr.timestamps)
@@ -357,6 +384,7 @@ def merge_tracks(tracks: list[Track], frame_w: int,
                                 timestamps=list(tr.timestamps),
                                 boxes=list(tr.boxes),
                                 total_seconds=_track_seconds(tr)))
+            recent.append(merged[-1])
     merged.sort(key=lambda t: t.total_seconds, reverse=True)
     for i, t in enumerate(merged):
         t.track_id = i
@@ -374,6 +402,51 @@ def _track_seconds(track: Track) -> float:
     gaps = [b - a for a, b in zip(track.frames, track.frames[1:])]
     typical = sum(gaps) / len(gaps) if gaps else 1.0
     return typical * (len(track.frames) - 1)
+
+
+def duration_weights(frames: list[FrameScore],
+                     tracks: list[Track]) -> dict[int, float]:
+    """每一帧 → 「它那个人出现得有多久」的加成 (1.0 ~ 1.5)。 (2026-12-05)
+
+    帧属于哪条轨迹: **精确**映射 (轨迹就是用这些帧建的) —— 找不到就退
+    化成「时间最近的那条」。两种算法结果一致 (一条轨迹里的那个时间戳
+    离它自己最近, 距离 0)。
+
+    加成 = 1.0 + 0.5 × (这条轨迹的时长 / 最长轨迹的时长)。
+    """
+    if not tracks:
+        return {}
+    track_seconds = {t.track_id: t.total_seconds for t in tracks}
+    max_seconds = max(track_seconds.values()) if track_seconds else 0.0
+    owner: dict[int, int] = {}
+    for t in tracks:
+        for idx in t.frames:
+            owner[idx] = t.track_id
+
+    out: dict[int, float] = {}
+    for fs in frames:
+        tid = owner.get(fs.index)
+        if tid is None:
+            tid = _nearest_track_id(fs, tracks)
+        if tid is not None and max_seconds > 0:
+            out[fs.index] = 1.0 + 0.5 * (
+                track_seconds.get(tid, 0.0) / max_seconds)
+        else:
+            out[fs.index] = 1.0
+    return out
+
+
+def _nearest_track_id(fs: FrameScore, tracks: list[Track]) -> int | None:
+    """离这一帧**时间最近**的那条轨迹 (粗配的兜底)。"""
+    best_id = None
+    best_d = None
+    for t in tracks:
+        for ts in t.timestamps:
+            d = abs(ts - fs.timestamp)
+            if best_d is None or d < best_d:
+                best_d = d
+                best_id = t.track_id
+    return best_id
 
 
 def frames_similar(a: FrameScore, b: FrameScore, threshold: float = 0.9) -> bool:
@@ -690,22 +763,29 @@ def iter_sampled_frames(video_path: str, sample_fps: float = 2.0,
 def analyze_video(video_path: str, sample_fps: float = 2.0,
                  max_candidates: int = 50,
                  duration_seconds: float | None = None,
-                 window: float = SAMPLE_WINDOW
+                 window: float = SAMPLE_WINDOW,
+                 cancel_event=None
                  ) -> tuple[list[FrameScore], list[Track], int, int]:
     """分析一个视频 → (候选帧, 轨迹, 画面宽, 画面高)。
 
-    **阶段1 (粗筛)**: 全采样帧跑检测 + 质量指标 + 场景检测, 取 top
+    **阶段1 (粗筛)**: 全采样帧跑检测 + 质量指标 + 场景检测。
+
+    **阶段2 (跟踪)**: 用**所有**有脸的帧建轨迹, 统计「谁出现最久」。
+
+    **阶段3 (选候选)**: 加上「出现时长」的加成后, 按**最终分**取 top
     `max_candidates` 帧。
 
-    **阶段2 (跟踪)**: 只在这 `max_candidates` 帧之间做跟踪, 统计
-    「谁出现最久」。
-
-    跟踪只用在候选帧上而不是全帧 —— 开销从 0.6 分钟降到 0.2 秒,
-    精度一样 (见方案文档)。
+    ⚠️ **阶段2/3 的顺序是 2026-12-05 改的**: 以前先用「不带时长加成」
+    的分取 top 50, 再只用这 50 帧建轨迹 → 「出现最久」的统计只发生在那
+    50 帧里, 一个**一直在场但构图/质量分不高**的主体永远选不出来。
+    现在轨迹建在**全部**有脸的帧上, 加成算完再切候选。
 
     **`duration_seconds`** (2026-12-05): 给了时长就**只抽中间 `window`**
     (默认 70% —— 前 15% 是片头、后 15% 是片尾, 基本没有可用画面)。
     不给 (或时长为 0) → 抽全片 (老行为)。
+
+    **`cancel_event`** (2026-12-05): 传一个 `threading.Event` 进来,
+    分析途中会被打断 → 抛 `AnalysisCancelled`。
     """
     cv2 = _cv2()
     import numpy as np  # noqa: PLC0415
@@ -721,43 +801,56 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
     frame_w = frame_h = 0
     raw_by_index: dict[int, tuple] = {}
 
-    for index, ts, frame in iter_sampled_frames(video_path, sample_fps,
-                                                 start, span):
-        if frame_w == 0:
-            frame_h, frame_w = frame.shape[:2]
-        small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (160, 90))
-        corr = 1.0
-        if prev_small is not None:
-            corr = histogram_correlation(prev_small, small)
-        prev_small = small
+    frames_iter = iter_sampled_frames(video_path, sample_fps, start, span)
+    try:
+        for index, ts, frame in frames_iter:
+            # 每 32 帧查一次取消 —— 延迟 ~0.1 秒 (4K), 「停止」立刻响应
+            if cancel_event is not None and (index & 0x1F) == 0 \
+                    and cancel_event.is_set():
+                raise AnalysisCancelled()
+            if frame_w == 0:
+                frame_h, frame_w = frame.shape[:2]
+            small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (160, 90))
+            corr = 1.0
+            if prev_small is not None:
+                corr = histogram_correlation(prev_small, small)
+            prev_small = small
 
-        faces = detect_faces(frame)
-        fs = FrameScore(index=index, timestamp=ts, faces=faces,
-                        scene_corr=corr)
-        if faces:
-            sharp, bright, contrast, clutter = frame_metrics(cv2, frame, faces)
-            fs.sharpness = sharp
-            fs.brightness = bright
-            fs.contrast = contrast
-            fs.clutter = clutter
-            fs.subject = max(faces, key=lambda f: f.area)
-            fs.score = frame_score(fs, frame_w, frame_h)
-        scored.append(fs)
-        if fs.subject is not None:
-            raw_by_index[index] = (fs.subject.x, fs.subject.y,
-                                   fs.subject.w, fs.subject.h)
+            faces = detect_faces(frame)
+            fs = FrameScore(index=index, timestamp=ts, faces=faces,
+                            scene_corr=corr)
+            if faces:
+                sharp, bright, contrast, clutter = frame_metrics(cv2, frame,
+                                                                faces)
+                fs.sharpness = sharp
+                fs.brightness = bright
+                fs.contrast = contrast
+                fs.clutter = clutter
+                fs.subject = max(faces, key=lambda f: f.area)
+                fs.score = frame_score(fs, frame_w, frame_h)
+            scored.append(fs)
+            if fs.subject is not None:
+                raw_by_index[index] = (fs.subject.x, fs.subject.y,
+                                       fs.subject.w, fs.subject.h)
+    finally:
+        # 取消/异常 → 显式关掉生成器 → 管道关闭, ffmpeg 收到 EPIPE 走人
+        frames_iter.close()
 
     # 只保留「不是转场」的帧
     usable = [s for s in scored if s.subject is not None
               and not is_scene_cut(s.scene_corr)]
-    for s in usable:
-        s.score = frame_score(s, frame_w, frame_h)
 
-    # 取 top N 候选
+    # 轨迹建在**全部**有脸的帧上 (不是只有 top 50) —— 「出现最久」才是真的
+    tracks = build_tracks(usable, frame_w, raw_by_index, sample_fps)
+
+    # 时长加成 → 按**最终分**取 top N 候选
+    weights = duration_weights(usable, tracks)
+    for s in usable:
+        s.score = frame_score(s, frame_w, frame_h,
+                              duration_weight=weights.get(s.index, 1.0))
     candidates = sorted(usable, key=lambda s: s.score, reverse=True)[:max_candidates]
     candidates.sort(key=lambda s: s.index)
 
-    tracks = build_tracks(candidates, frame_w, raw_by_index, sample_fps)
     return candidates, tracks, frame_w, frame_h
 
 
@@ -796,8 +889,14 @@ def extract_frame_at(video_path: str, seconds: float, output_path: str) -> bool:
 
 
 def poster_filename(base_name: str, index: int) -> str:
-    """海报文件名: `{视频名}_best1.png`"""
-    return f'{base_name}_best{index}.png'
+    """海报文件名: `{视频名}_best1.png`
+
+    ⚠️ **名字要洗过** (2026-12-05): 标题来自 ffprobe 的元数据, 是自由
+    文本 —— `AC/DC` 会让输出路径多出一层目录 (写不进去), `12:34` 在
+    Windows 上根本非法。洗完的名字跟「查看已有截图」那边对齐。
+    """
+    from video_core import safe_base_name  # noqa: PLC0415 (惰性: 免得循环导入)
+    return f'{safe_base_name(base_name)}_best{index}.png'
 
 
 def poster_dest_for(parent: str) -> str:

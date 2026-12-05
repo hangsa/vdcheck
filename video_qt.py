@@ -1217,7 +1217,13 @@ def _best_frames_worker(files, output_dir, cancel_event, result_queue,
                 # 只抽视频的**中间 70%** (2026-12-05) —— 片头片尾没什么
                 # 可用画面, 连解码带分析都是白做。时长从 ffprobe 的结果来
                 # (VideoInfo.duration_seconds); 没有就抽全片。
-                duration_seconds=getattr(info, 'duration_seconds', None))
+                duration_seconds=getattr(info, 'duration_seconds', None),
+                # 「停止」在**分析途中**也生效 (2026-12-05) —— 以前要等
+                # 整个视频分析完才停。
+                cancel_event=cancel_event)
+        except vp.AnalysisCancelled:
+            # 用户点了「停止」—— **不算失败**, 也不计入进度
+            return
         except Exception as exc:
             result_queue.put(('best_failed', (r, str(exc))))
             with lock:
@@ -1229,26 +1235,9 @@ def _best_frames_worker(files, output_dir, cancel_event, result_queue,
         if cancel_event.is_set():
             return
 
-        # 「出现时间长」→ 给主体性加权。轨迹总时长归一化成 0~1 的加成。
-        track_seconds = {t.track_id: t.total_seconds for t in tracks}
-        max_seconds = max(track_seconds.values()) if track_seconds else 0.0
-        weight_of: dict[int, float] = {}
-        for fs in cands:
-            # 候选帧落在哪条轨迹上? 用「时间最近 + 位置最近」粗配
-            best_id = None
-            best_d = None
-            for t in tracks:
-                for ts in t.timestamps:
-                    d = abs(ts - fs.timestamp)
-                    if best_d is None or d < best_d:
-                        best_d = d
-                        best_id = t.track_id
-            if best_id is not None and max_seconds > 0:
-                # 出现越久 → 加成越大 (1.0 ~ 1.5)
-                weight_of[fs.index] = 1.0 + 0.5 * (
-                    track_seconds.get(best_id, 0.0) / max_seconds)
-            else:
-                weight_of[fs.index] = 1.0
+        # 「出现时间长」→ 给主体性加权 (analyze_video 里已经算过一次,
+        # 这里按**竖屏**的构图中心再算一遍 —— 见 frame_score 的 portrait)
+        weight_of = vp.duration_weights(cands, tracks)
 
         rescored = []
         for fs in cands:

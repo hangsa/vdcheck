@@ -1269,6 +1269,25 @@ PARTNAME_HINTS = ('partname', 'part_name', '分集', '集名', '期数', '话数
 # 文件名里的非法字符 (Windows 那套) —— 一律换成 _
 _ILLEGAL_NAME_CHARS = re.compile(r'[\\/:*?"<>|]')
 
+
+def safe_base_name(name: str, fallback: str = 'video') -> str:
+    """把一个名字变成**能当文件名**的字符串 (2026-12-05)。
+
+    - Windows 那套非法字符 (`\ / : * ? " < > |`) → `_`
+    - 连续空白 → 一个空格; 首尾空白和点去掉 (Windows 不让文件名以点结尾)
+    - 太长 → 截到 120 (跟 `render_filename` 一个口径)
+    - 洗完是空的 → `fallback`
+
+    ⚠️ **元数据标题不能直接当文件名** —— ffprobe 的 `title` 标签是用户/
+    片方的自由文本, 里面出现 `AC/DC` 或 `12:34` 是常事。带 `/` 的标题会
+    让输出路径多出一层目录 (写不进去), 带 `:` 的在 Windows 上根本非法。
+    """
+    cleaned = _ILLEGAL_NAME_CHARS.sub('_', str(name or ''))
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip().strip('. ')
+    if len(cleaned) > 120:
+        cleaned = cleaned[:120].rstrip('. ')
+    return cleaned or fallback
+
 # 认得的图片扩展名 (用来判断 URL 后缀能不能直接用)
 _IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif',
                '.tiff', '.avif'}
