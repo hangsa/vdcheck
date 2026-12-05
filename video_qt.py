@@ -17,12 +17,12 @@ import traceback
 from dataclasses import dataclass
 
 from PySide6.QtCore import (
-    QAbstractTableModel, QEvent, QModelIndex, QObject, Qt, QThread,
-    QTimer, Signal, Slot,
+    QAbstractTableModel, QEvent, QMimeData, QModelIndex, QObject, Qt,
+    QThread, QTimer, Signal, Slot,
 )
 from PySide6.QtGui import (
-    QBrush, QColor, QFont, QFontMetrics, QImage, QKeySequence, QPixmap,
-    QShortcut,
+    QBrush, QColor, QDrag, QFont, QFontMetrics, QImage, QKeySequence,
+    QPainter, QPixmap, QShortcut,
 )
 from PySide6.QtWidgets import (
     QApplication, QAbstractItemView, QCheckBox, QComboBox, QDialog,
@@ -634,6 +634,34 @@ class SnapshotGridModel(QAbstractTableModel):
     def time_tokens(self) -> list[str]:
         return list(self._tokens)
 
+    def reorder_time_columns(self, order: list[int]) -> None:
+        """按 `order` 重排时间点列 (2026-12-05 拖动排序)。
+
+        `order[i]` = 旧的**第 i 个**时间点列 (下标从 0 起, 不含序号/标题)
+        要挪到的**新位置** i。换的是**列的先后**, 不是哪张图 —— 单元格
+        状态跟着它原来那一列走。
+        """
+        if len(order) != len(self._tokens):
+            return
+        old_tokens = self._tokens
+        old_cells = self._cells
+        # 旧列下标 → 新列下标
+        moved = [0] * len(order)
+        for new_idx, old_idx in enumerate(order):
+            moved[old_idx] = new_idx
+        self.beginResetModel()
+        self._tokens = [old_tokens[c] for c in order]
+        cells: dict[tuple[int, int], CellState] = {}
+        for (row, col), state in old_cells.items():
+            if col < 2:
+                cells[(row, col)] = state
+                continue
+            idx = col - 2
+            if 0 <= idx < len(moved):
+                cells[(row, 2 + moved[idx])] = state
+        self._cells = cells
+        self.endResetModel()
+
     def is_time_column(self, section: int) -> bool:
         """该列是不是时间点列 (画面列)。"""
         return section >= 2
@@ -756,6 +784,25 @@ class SnapshotDelegate(QStyledItemDelegate):
         """
         self._pixmaps.pop((row, col), None)
 
+    def reorder_columns(self, order: list[int]) -> None:
+        """缩略图跟着列走 (2026-12-05 拖动排序)。
+
+        `order[i]` = 旧的第 i 个时间点列要挪到的新位置 i —— 与
+        `SnapshotGridModel.reorder_time_columns` 是同一套下标。
+        """
+        moved = [0] * len(order)
+        for new_idx, old_idx in enumerate(order):
+            moved[old_idx] = new_idx
+        pixmaps: dict[tuple[int, int], QPixmap] = {}
+        for (row, col), pixmap in self._pixmaps.items():
+            if col < 2:
+                pixmaps[(row, col)] = pixmap
+                continue
+            idx = col - 2
+            if 0 <= idx < len(moved):
+                pixmaps[(row, 2 + moved[idx])] = pixmap
+        self._pixmaps = pixmaps
+
     # ---- 画 ----
 
     def initStyleOption(self, option, index):
@@ -857,6 +904,164 @@ class TimeTokenEdit(QLineEdit):
         self.setSelection(start, end - start)
 
 
+# 拖动排序用的 MIME 类型 —— 只有本程序内部的时间点组之间用它搬来搬去
+_TIMEPOINT_MIME = 'application/x-vdcheck-timepoint'
+
+
+class _DragHandle(QWidget):
+    """时间点组的**拖动手柄** (2026-12-05)。
+
+    手柄是**单独的控件**, 不是整组都能拖:
+
+    - 输入框里按下鼠标是**选文本** —— 跟拖动排序会打架
+    - 删除按钮按下去是**删这一组** —— 不能当成拖动
+
+    图案是**自己画的三个小横杠**, 不用文字 —— 字体里有没有那个符号
+    各平台不一样 (Windows 的宋体就没有), 自己画最稳。
+    """
+
+    def __init__(self, row, parent=None):
+        super().__init__(parent)
+        self._row = row
+        self._press_pos = None
+        self.setFixedWidth(14)
+        self.setCursor(Qt.OpenHandCursor)
+        self.setToolTip('按住拖动可调整时间点的顺序')
+
+    # ---- 拖动 ----
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.LeftButton:
+            self._press_pos = event.position().toPoint()
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._press_pos is None or not (event.buttons() & Qt.LeftButton):
+            return
+        delta = event.position().toPoint() - self._press_pos
+        limit = QApplication.startDragDistance()
+        if abs(delta.x()) < limit and abs(delta.y()) < limit:
+            return          # 还没到拖动的门槛 —— 当成普通点击
+        self._press_pos = None
+        self._row.begin_drag()
+
+    def mouseReleaseEvent(self, event) -> None:
+        self._press_pos = None
+        super().mouseReleaseEvent(event)
+
+    # ---- 画 ----
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        color = QColor('#9a9a9a') if self.isEnabled() else QColor('#c4c4c4')
+        bar_h, gap, bar_w = 2, 3, 10
+        total = bar_h * 3 + gap * 2
+        y = (self.height() - total) // 2
+        x = (self.width() - bar_w) // 2
+        for _ in range(3):
+            painter.fillRect(x, y, bar_w, bar_h, color)
+            y += bar_h + gap
+
+
+class TimePointRow(QWidget):
+    """一个时间点组的**外壳** —— [手柄][类型标记][输入框][删除按钮]。
+
+    整组做成**一个控件**才能整体拖动 (2026-12-05): 以前这三个控件是
+    平铺在 layout 里的, 没有「一组」这个东西可以搬。
+    组里的控件还是原来那几个, 位置和顺序都没变。
+    """
+
+    def __init__(self, kind: str, default: str, dialog, parent=None):
+        super().__init__(parent)
+        self.kind = kind
+        self.dialog = dialog
+        self._drop_side = -1        # -1 没在拖 / 0 插到它左边 / 1 插到它右边
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(3)
+        self.handle = _DragHandle(self)
+        lay.addWidget(self.handle)
+        self.label = None
+        if kind == '逆':
+            # 只有逆时间点有标记 —— 正的不加「正」字 (2026-11-04 用户要求);
+            # 标记用 'R' (与文件名、表头一致)
+            self.label = QLabel('R')
+            self.label.setFixedWidth(12)
+            self.label.setAlignment(Qt.AlignCenter)
+            self.label.setStyleSheet('font-weight: bold;')
+            lay.addWidget(self.label)
+        self.edit = TimeTokenEdit(default)
+        self.edit.setFixedWidth(110)
+        lay.addWidget(self.edit)
+        self.delete_btn = QPushButton('×')
+        self.delete_btn.setFixedWidth(24)
+        self.delete_btn.setToolTip('删除这个时间点')
+        lay.addWidget(self.delete_btn)
+        self.setAcceptDrops(True)
+
+    # ---- 拖动 ----
+
+    def begin_drag(self) -> None:
+        """发起一次拖动 —— 负载里带上「我是第几个组」。"""
+        index = self.dialog.group_index(self)
+        if index < 0:
+            return
+        mime = QMimeData()
+        mime.setData(_TIMEPOINT_MIME, str(index).encode('utf-8'))
+        drag = QDrag(self)
+        drag.setMimeData(mime)
+        drag.setPixmap(self.grab())
+        drag.setHotSpot(self.handle.mapTo(self, self.handle.rect().topLeft()))
+        drag.exec(Qt.MoveAction)
+
+    def set_drop_side(self, side: int) -> None:
+        """-1 不显示 / 0 插到左边 / 1 插到右边 (拖动时的插入指示线)。"""
+        if side != self._drop_side:
+            self._drop_side = side
+            self.update()
+
+    def dragEnterEvent(self, event) -> None:
+        if event.mimeData().hasFormat(_TIMEPOINT_MIME):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event) -> None:
+        if not event.mimeData().hasFormat(_TIMEPOINT_MIME):
+            event.ignore()
+            return
+        # 落在左半边 → 插到它**前面**; 右半边 → 插到它**后面**
+        self.set_drop_side(0 if event.position().x() < self.width() / 2 else 1)
+        event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event) -> None:
+        self.set_drop_side(-1)
+        event.accept()
+
+    def dropEvent(self, event) -> None:
+        side = 0 if event.position().x() < self.width() / 2 else 1
+        self.set_drop_side(-1)
+        if not event.mimeData().hasFormat(_TIMEPOINT_MIME):
+            event.ignore()
+            return
+        src = int(bytes(event.mimeData().data(_TIMEPOINT_MIME)).decode('utf-8'))
+        self.dialog.move_time_point(src, self, side)
+        event.acceptProposedAction()
+
+    # ---- 画 ----
+
+    def paintEvent(self, event) -> None:
+        super().paintEvent(event)
+        if self._drop_side < 0:
+            return
+        painter = QPainter(self)
+        color = QColor('#3daee9')
+        if self._drop_side == 0:
+            painter.fillRect(0, 0, 3, self.height(), color)
+        else:
+            painter.fillRect(self.width() - 3, 0, 3, self.height(), color)
+
+
 @dataclass
 class TimePointGroup:
     """一个时间点: 类型 (正/逆) + 输入框 + 删除按钮。
@@ -866,11 +1071,16 @@ class TimePointGroup:
 
     **正时间点没有标记标签** (2026-11-04 用户要求: 不用加「正」字);
     逆时间点有个 `R` 的标记 (标签 + 文件名 + 表头都用 R)。
+
+    `gid` 是这一组的**稳定编号** (2026-12-05): 拖动排序时靠它认出
+    「这一列原来对应哪个时间点」—— 列会换位置, 编号不会。
     """
     kind: str                       # '正' | '逆'
     label: QLabel | None            # 类型标记 (只有逆时间点有)
     edit: TimeTokenEdit             # 时间点输入框
     delete_btn: QPushButton         # 删除这一组
+    row: TimePointRow               # 这一组的外壳 (拖动排序时搬它)
+    gid: int = 0                    # 稳定编号
 
     def first_widget(self):
         """这一组最左边的控件 (标记标签, 没有就是输入框)。"""
@@ -1710,6 +1920,14 @@ class SnapshotDialog(QDialog):
         # 每个时间点的类型 (正/逆)。默认三个里**前两个正、第 3 个逆**
         # (2026-11-04 用户要求)。
         self._kinds = list(default_time_kinds)
+        # 时间点组的**稳定编号** (2026-12-05 拖动排序用): 拖动时列会
+        # 换位置, 编号不动 —— 靠它把「网格的列」和「界面上的时间点」
+        # 对上号。
+        self._tp_gid = 0
+        # 网格当前的时间点列**分别对应哪个组** (按列序)。空 = 网格的列
+        # 跟界面上的时间点对不上 (「查看已有截图」的列来自**目录**),
+        # 这时拖动排序不去动网格。
+        self._tp_col_gids: list[int] = []
         self._state = 'idle'          # idle / running / paused / done
         self._pause = threading.Event()   # 没 set = 暂停中
         self._pause.set()                  # 默认「在跑」
@@ -1771,17 +1989,20 @@ class SnapshotDialog(QDialog):
         browse_btn = QPushButton('浏览')
         browse_btn.clicked.connect(self._browse_output_dir)
         row1.addWidget(browse_btn)
-        # 「使用 GPU」(2026-11-28 用户拍板, 2026-11-30 改文案): 默认勾 ——
-        # 能用就用 (探测不到自动走 CPU, 用户无感)。取消勾 = 强制 CPU
-        # (省电 / 显卡占用高 / 排查问题时用)。
+        # 「使用 GPU」(2026-11-28 用户拍板, 2026-11-30 改文案,
+        # **2026-12-05 默认不勾**): 默认**不勾** —— 硬解不一定更快
+        # (见 CLAUDE.md 的「GPU 硬件解码」一节: 硬件解码器不会跳帧, 长 GOP
+        # 的文件走 GPU 反而慢好几倍), 默认走 CPU 才是稳的那条路。
+        # 想用的时候自己勾上; 勾了但探测不到后端 → 自动回退 CPU。
         #
         # ⚠️ 文案是「使用 GPU」(**不带「加速」**) —— 2026-11-30 用户要求改的。
         #    顺带说一句: 「加速」这个词本来也不准确 —— GPU 有时反而**更慢**
         #    (见 CLAUDE.md 的「GPU 硬件解码」一节: 硬件解码器不会跳帧)。
         self.gpu_check = QCheckBox('使用 GPU')
-        self.gpu_check.setChecked(True)
+        self.gpu_check.setChecked(False)
         self.gpu_check.setToolTip(
-            '用显卡硬解抽帧。不支持时自动回退到 CPU。')
+            '用显卡硬解抽帧 (默认不勾 —— 硬解不一定更快)。\n'
+            '不支持时自动回退到 CPU。')
         row1.addWidget(self.gpu_check)
         # 「查看已有截图」在「开始截图」左边 —— 两个按钮职责分明:
         # 后者抽帧 (覆盖旧文件), 前者**只读**, 把上次截的图翻出来看。
@@ -1985,45 +2206,100 @@ class SnapshotDialog(QDialog):
 
     def _add_time_token_entry(self, default: str = '00:00:00:00',
                                kind: str = '正') -> None:
-        """加一个时间点 (一组三个控件: 类型标记 + 输入框 + 删除按钮)。
+        """加一个时间点 (一组: 手柄 + 类型标记 + 输入框 + 删除按钮)。
 
         类型在**添加的时候**定下 —— 之后只有「删掉重来」能换类型。
+
+        整组装在一个 `TimePointRow` 里 (2026-12-05) —— 有了外壳才能
+        整体拖动排序。
         """
-        label = None
-        if kind == '逆':
-            # 只有逆时间点有标记 —— 正的不加「正」字 (2026-11-04 用户要求);
-            # 标记用 'R' (与文件名、表头一致)
-            label = QLabel('R')
-            label.setFixedWidth(12)
-            label.setAlignment(Qt.AlignCenter)
-            label.setStyleSheet('font-weight: bold;')
-        edit = TimeTokenEdit(default)
-        edit.setFixedWidth(110)
-        delete_btn = QPushButton('×')
-        delete_btn.setFixedWidth(24)
-        delete_btn.setToolTip('删除这个时间点')
-        if label is not None:
-            self._tp_layout.addWidget(label)
-        self._tp_layout.addWidget(edit)
-        self._tp_layout.addWidget(delete_btn)
+        self._tp_gid += 1
+        row = TimePointRow(kind, default, self, self._tp_container)
+        self._tp_layout.addWidget(row)
         self._tp_groups.append(
-            TimePointGroup(kind=kind, label=label, edit=edit,
-                           delete_btn=delete_btn))
-        delete_btn.clicked.connect(lambda: self._delete_time_point(edit))
+            TimePointGroup(kind=kind, label=row.label, edit=row.edit,
+                           delete_btn=row.delete_btn, row=row,
+                           gid=self._tp_gid))
+        row.delete_btn.clicked.connect(lambda: self._delete_time_point(row.edit))
 
     def _delete_time_point(self, edit: TimeTokenEdit) -> None:
         """删掉一个时间点 —— **默认的也能删** (2026-11-04 用户要求)。"""
         for group in list(self._tp_groups):
             if group.edit is not edit:
                 continue
-            for widget in (group.label, group.edit, group.delete_btn):
-                if widget is None:
-                    continue
-                self._tp_layout.removeWidget(widget)
-                widget.setParent(None)
-                widget.deleteLater()
+            self._tp_layout.removeWidget(group.row)
+            group.row.setParent(None)
+            group.row.deleteLater()
             self._tp_groups.remove(group)
             return
+
+    # ---- 拖动排序 (2026-12-05) ----
+
+    def group_index(self, row: TimePointRow) -> int:
+        """这一组在列表里的下标 (拖动的负载里带的就是它)。"""
+        for i, group in enumerate(self._tp_groups):
+            if group.row is row:
+                return i
+        return -1
+
+    def move_time_point(self, src_index: int, target_row: TimePointRow,
+                        side: int) -> None:
+        """把第 `src_index` 组挪到 `target_row` 的左边 (side=0) / 右边 (side=1)。
+
+        网格的列也跟着换顺序 —— 换的是**列的先后**, 缩略图留在原来的
+        时间点上。
+        """
+        groups = self._tp_groups
+        if not (0 <= src_index < len(groups)):
+            return
+        dst = self.group_index(target_row)
+        if dst < 0:
+            return
+        if side:
+            dst += 1
+        # 落在自己身上 (或紧挨着自己的那一侧) → 不用动
+        if dst == src_index or dst == src_index + 1:
+            return
+        group = groups.pop(src_index)
+        if dst > src_index:
+            dst -= 1          # 前面少了一个, 插入位置跟着往前挪
+        groups.insert(dst, group)
+        # 布局里也跟着挪 —— layout 里的顺序就是界面上的顺序
+        self._tp_layout.removeWidget(group.row)
+        self._tp_layout.insertWidget(dst, group.row)
+        # ⚠️ layout 的**几何**默认要等下一次事件循环才更新 —— 这里
+        #    立刻 activate 一下, 免得拖完看着「没动」(下一轮才跳)。
+        self._tp_layout.activate()
+        self._reorder_grid_columns()
+
+    def _reorder_grid_columns(self) -> None:
+        """拖动排序后, 网格的时间点列跟着换顺序。
+
+        只有**网格的列确实对应界面上的时间点**时才动 (「查看已有截图」
+        的列来自目录, 对不上号 → 不动)。
+
+        ⚠️ **这一轮还在跑 (或暂停中) 时不动列** —— worker 手里的列号是
+        起跑时那一版 (按 token 列表 enumerate 出来的), 中途换列会把
+        抽好的图贴错格子。列留到下一轮重建。
+        """
+        if self._state in ('running', 'paused'):
+            return
+        col_gids = self._tp_col_gids
+        if len(col_gids) < 2:
+            return
+        group_pos = {g.gid: i for i, g in enumerate(self._tp_groups)}
+        # 还在界面上的列 (被删掉的组留在原位, 不参与排序)
+        live = [c for c in range(len(col_gids)) if col_gids[c] in group_pos]
+        if len(live) < 2:
+            return
+        live_sorted = sorted(live, key=lambda c: group_pos[col_gids[c]])
+        order = list(range(len(col_gids)))
+        for slot, c in zip(live, live_sorted):
+            order[slot] = c
+        if order == list(range(len(col_gids))):
+            return
+        self.model.reorder_time_columns(order)
+        self.delegate.reorder_columns(order)
 
     # ---- 截图地址 ----
 
@@ -2261,6 +2537,9 @@ class SnapshotDialog(QDialog):
 
         self._tokens = tokens
         self.model.set_time_tokens(tokens)
+        # 网格的列 ↔ 界面上的时间点 对上号 (拖动排序时靠它换列序)
+        self._tp_col_gids = [g.gid for g in self._tp_groups
+                             if g.edit.text().strip()]
         self.delegate.clear_thumbnails()
         self._sync_columns()
         # 贴回已截好的缩略图 (重建网格把状态清了)
@@ -2392,10 +2671,17 @@ class SnapshotDialog(QDialog):
         return count
 
     def _set_time_points_enabled(self, enabled: bool) -> None:
-        """抽帧期间锁住时间点区 (输入框 / 删除按钮 / 「+」)。"""
+        """抽帧期间锁住时间点区 (输入框 / 删除按钮 / 「+」/ 拖动手柄)。
+
+        ⚠️ 拖动手柄也要锁 —— 抽帧时换顺序会跟 worker 手里的时间点
+        列表对不上 (worker 用的是起跑时那一版)。
+        """
         for group in self._tp_groups:
             group.edit.setEnabled(enabled)
             group.delete_btn.setEnabled(enabled)
+            group.row.handle.setEnabled(enabled)
+            group.row.handle.setCursor(
+                Qt.OpenHandCursor if enabled else Qt.ArrowCursor)
         self.add_btn.setEnabled(enabled)
 
     # ---- worker 结果 ----
@@ -2495,6 +2781,9 @@ class SnapshotDialog(QDialog):
             # 重建网格: 列 = 目录里实际存在的时间点
             self._tokens = tokens
             self.model.set_time_tokens(tokens)
+            # ⚠️ 这里的列来自**目录**, 跟界面上的时间点对不上号 →
+            #    拖动排序不去动这些列 (见 _reorder_grid_columns)
+            self._tp_col_gids = []
             self.delegate.clear_thumbnails()
             self._sync_columns()
         elif msg_type == 'existing_cell':

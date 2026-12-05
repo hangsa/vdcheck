@@ -386,22 +386,29 @@ def _run() -> int:
     # 2026-11-04: 每个时间点是一**组** [类型标记][输入框][删除按钮],
     # 所以「紧挨标签」看的是**组** (类型标记), 组与组之间看的是
     # 「上一个组的删除按钮 → 下一个组的类型标记」。
-    # 正时间点没有标记标签, 逆的才有 → 组的左边缘取 first_widget()
-    _gx = _dp._tp_groups[0].first_widget().mapTo(
-        _dp, _dp._tp_groups[0].first_widget().rect().topLeft()).x()
+    # 2026-12-05: 组外面又套了一层 `TimePointRow` (为了能整体**拖动
+    # 排序**) → 组的左右边界改看**外壳** (里面多了一个拖动手柄)。
+    _gx = _dp._tp_groups[0].row.mapTo(
+        _dp, _dp._tp_groups[0].row.rect().topLeft()).x()
     check("第一个时间点组紧挨「时间点:」标签 (间距 ≤ 12px)",
           0 <= _gx - _lx <= 12,
           f"标签右边={_lx}px 组左边={_gx}px 间距={_gx - _lx}px")
     _gaps = []
     for i in range(len(_dp._tp_groups) - 1):
-        left = _dp._tp_groups[i].delete_btn.mapTo(
-            _dp, _dp._tp_groups[i].delete_btn.rect().topLeft()).x()
-        left += _dp._tp_groups[i].delete_btn.width()
-        right = _dp._tp_groups[i + 1].first_widget().mapTo(
-            _dp, _dp._tp_groups[i + 1].first_widget().rect().topLeft()).x()
+        left = _dp._tp_groups[i].row.mapTo(
+            _dp, _dp._tp_groups[i].row.rect().topLeft()).x()
+        left += _dp._tp_groups[i].row.width()
+        right = _dp._tp_groups[i + 1].row.mapTo(
+            _dp, _dp._tp_groups[i + 1].row.rect().topLeft()).x()
         _gaps.append(right - left)
     check("各时间点组按顺序紧挨排列 (间距 ≤ 12px)",
           all(0 <= g <= 12 for g in _gaps), f"gaps={_gaps}")
+    # 2026-12-05: 每组左边有一个**拖动手柄** (按住拖动换顺序)
+    check("每个时间点组都有拖动手柄",
+          all(g.row.handle is not None for g in _dp._tp_groups))
+    check("手柄在组的最左边",
+          all(g.row.layout().indexOf(g.row.handle) == 0
+              for g in _dp._tp_groups))
     check("「+」按钮仍在行的最右 (与 Tk 版一致)",
           _plus.mapTo(_dp, _plus.rect().topLeft()).x() >= _dp.width() - 60,
           f"x={_plus.mapTo(_dp, _plus.rect().topLeft()).x()} "

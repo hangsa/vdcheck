@@ -372,7 +372,10 @@ def test_gpu_checkbox():
     try:
         dlg = video_qt.SnapshotDialog(win, [make_info('a.mp4')], out)
         check('有「使用 GPU」勾选框', hasattr(dlg, 'gpu_check'))
-        check('**默认勾选**', dlg.gpu_check.isChecked(),
+        # 2026-12-05 用户要求: **默认不勾** —— 硬解不一定更快
+        # (硬件解码器不会跳帧, 长 GOP 的文件走 GPU 反而慢好几倍),
+        # 默认走 CPU 才是稳的那条路。
+        check('**默认不勾** (2026-12-05)', not dlg.gpu_check.isChecked(),
               f"got={dlg.gpu_check.isChecked()}")
         # 2026-11-30 用户要求: 文案改成「使用 GPU」(原为「使用 GPU 加速」)
         check('文案是「使用 GPU」',
