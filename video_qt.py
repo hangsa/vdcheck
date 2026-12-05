@@ -1480,7 +1480,10 @@ def _best_frames_worker(files, output_dir, cancel_event, result_queue,
                 # 全被踢光会自动退回全部 (不会一颗都不剩)。
                 exclude_subtitles=exclude_subtitles,
                 # 「排除闭眼」 (2026-12-05) —— 闭着眼的画面像睡着了。
-                exclude_closed_eyes=exclude_closed_eyes)
+                exclude_closed_eyes=exclude_closed_eyes,
+                # 精筛阶段 (2026-12-05, Phase 2) —— 候选邻域加密重采样,
+                # 状态行要能看出「现在在精筛」。
+                stage_cb=lambda st: _stage(r, info.title, st))
         except vp.AnalysisCancelled:
             # 用户点了「停止」—— **不算失败**, 也不计入进度
             return
@@ -1519,7 +1522,22 @@ def _best_frames_worker(files, output_dir, cancel_event, result_queue,
                 break
             out_path = _claim_path(os.path.join(
                 output_dir, vp.poster_filename(base, i)))
-            if vp.extract_frame_at(info.full_path, fs.timestamp, out_path):
+            # ⚠️ **精筛阶段选中的帧直接写盘** (2026-12-05) —— 那一帧就是
+            #    **被评分的那一帧** (构造上保证), 不用再按时间戳 re-seek 抽
+            #    一遍 (那样抽出来的可能不是同一帧)。
+            #    没有 jpeg (粗筛路径 / 老代码) → 退回按时间戳抽。
+            written = False
+            if getattr(fs, 'jpeg', None):
+                try:
+                    with open(out_path, 'wb') as fh:
+                        fh.write(fs.jpeg)
+                    written = os.path.exists(out_path)
+                except OSError:
+                    written = False
+            if not written:
+                written = vp.extract_frame_at(info.full_path, fs.timestamp,
+                                             out_path)
+            if written:
                 paths.append(out_path)
                 scores.append(fs.score)
                 suspects.append(bool(getattr(fs, 'subtitle_suspect', False)))

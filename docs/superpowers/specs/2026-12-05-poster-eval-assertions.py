@@ -102,10 +102,20 @@ def select_output(video_poster, path: str, limit: int = 3,
     return video_poster.select_best(cands, limit=limit)
 
 
-def measure_frame(video_poster, path: str, timestamp: float) -> dict:
-    """量一张出图的帧。"""
+def measure_frame(video_poster, path: str, timestamp: float,
+                  jpeg: bytes | None = None) -> dict:
+    """量一张出图的帧。
+
+    ⚠️ **优先用 `jpeg`** (精筛阶段存下来的那一帧) —— 那才是**真正写到
+    磁盘上**的那张图; 按时间戳重抽可能不是同一帧。
+    """
     import cv2
-    frame = grab_at(path, timestamp)
+    import numpy as np
+    frame = None
+    if jpeg:
+        frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        frame = grab_at(path, timestamp)
     if frame is None:
         return {'ok': False}
     h, w = frame.shape[:2]
@@ -221,7 +231,8 @@ def main() -> int:
         total_t += dt
         rows = []
         for fs in picked:
-            m = measure_frame(video_poster, path, fs.timestamp)
+            m = measure_frame(video_poster, path, fs.timestamp,
+                              getattr(fs, 'jpeg', None))
             m['timestamp'] = fs.timestamp
             m['score'] = fs.score
             rows.append(m)

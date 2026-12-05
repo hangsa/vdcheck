@@ -144,7 +144,7 @@ check('完成 → 「精选完成：处理 3 个视频，产出 0 张」',
       f"got={dlg.status_label.text()!r}")
 
 # ---------------------------------------------------------------------------
-section('5. 真跑一遍 worker: 三个阶段按顺序报上来')
+section('5. 真跑一遍 worker: 四个阶段按顺序报上来')
 # ---------------------------------------------------------------------------
 FFMPEG = video_qt.video_poster.ffmpeg_path() if hasattr(
     video_qt, 'video_poster') else None
@@ -215,12 +215,14 @@ while not q.empty():
 kinds = [m[0] for m in msgs]
 stages = [m[1][2] for m in msgs if m[0] == 'best_stage']
 check('worker 报了阶段消息', 'best_stage' in kinds, f"got={kinds}")
-check('三个阶段按顺序: 分析 → 选片 → 出图',
-      stages == ['分析', '选片', '出图'], f"got={stages}")
+# ⚠️ 2026-12-05 (Phase 2): 多了一个「精筛」阶段 —— 粗筛之后要在候选
+#    邻域加密重采样, 这一段最慢, 状态行要能看出「现在在精筛」。
+check('四个阶段按顺序: 分析 → 精筛 → 选片 → 出图',
+      stages == ['分析', '精筛', '选片', '出图'], f"got={stages}")
 stage_rows = [m[1][0] for m in msgs if m[0] == 'best_stage']
-check('阶段消息带着**行号**', stage_rows == [0, 0, 0], f"got={stage_rows}")
+check('阶段消息带着**行号**', stage_rows == [0, 0, 0, 0], f"got={stage_rows}")
 stage_names = [m[1][1] for m in msgs if m[0] == 'best_stage']
-check('阶段消息带着**视频名**', stage_names == ['face.mp4'] * 3,
+check('阶段消息带着**视频名**', stage_names == ['face.mp4'] * 4,
       f"got={stage_names}")
 check('收尾消息还在', 'best_done' in kinds, f"got={kinds}")
 

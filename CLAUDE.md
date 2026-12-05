@@ -280,10 +280,28 @@ video, **original resolution**.
     panel is not `addWidget`-ed yet).
   - ⚠️ `QHBoxLayout` has **no** `setVisible` → the timepoint row needs a
     `QWidget` container to be hidden.
-- **Algorithm — three stages** (`video_poster.analyze_video`):
+- **Algorithm — coarse filter + fine stage** (`video_poster.analyze_video`):
   1. **Coarse filter** (every sampled frame, no tracking): ffmpeg `-vf fps=N`
      sampling (**drops frames during decode**) → YuNet face detection → quality
-     metrics → scene-cut detection.
+     metrics → **shot grouping**.
+  1b. **Fine stage** (2026-12-05, Phase 2): for each of the top
+     `FINE_CANDIDATES` (12) coarse candidates, re-sample its **±1 s
+     neighbourhood at 8 fps** (original resolution) → re-run the criteria →
+     take the best frame in the window.
+     - ⚠️ **WHY**: the coarse pass sees only 1 frame/s, but **subtitles are
+       intermittent** (2–3 s per line) and **a blink lasts 100–400 ms** →
+       the clean gaps are simply invisible at 1 fps. Measured: an 8 fps
+       window contains **6–16× more** subtitle-free frames.
+     - ⚠️ **The exclusions (subtitle / closed eyes) happen HERE, not in the
+       coarse pass**: excluding at 1 fps cuts the candidate pool from
+       41/44/25 frames down to **8/8/8** (measured).
+     - ✅ **The poster IS the scored frame**: the fine frame is kept as JPEG
+       bytes (`FrameScore.jpeg`) and written straight to disk — no re-seek
+       by timestamp (which could land on a different frame).
+     - ⚠️ The window must be decoded at **original resolution** — the
+       openness judgement disagrees with the 960-wide thumbnail on 2 of 9
+       frames.
+     - Cost: **6.3 s → 10.8 s** per 145 s 1080p clip.
   2. **Tracking** (over **every** frame that has a face): track along the
      timeline → accumulate each track's **on-screen duration** → the longest
      one is the **main character**.

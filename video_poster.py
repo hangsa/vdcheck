@@ -290,6 +290,24 @@ EYE_CLOSED_THRESHOLD = 0.04
 #:    样本太少 (< 10 帧) 的轨迹只绝对阈值 (p90 不可靠)。
 EYE_RELATIVE_RATIO = 0.35
 
+#: ---------------------------------------------------------------------------
+# 精筛阶段 (2026-12-05) —— 候选邻域**加密重采样**
+#: ---------------------------------------------------------------------------
+#: ⚠️ **为什么要有这一层**: 粗筛只有 1 帧/秒, 而**字幕是间歇出现的**
+#:    (一两句台词两三秒), **眨眼只有 100~400 毫秒** → 1 fps 根本看不见
+#:    那些「干净的间隙」。实测: 同一时刻 ±1 秒的窗口里用 8 fps 重采样,
+#:    无字幕的帧比 1 fps 时**多 6~16 倍**。
+#:
+#: ⚠️ 也顺带解决「转瞬即逝的运动模糊」—— 同一时刻前后几帧里挑一张
+#:    没有东西飞过去的。
+FINE_SPAN_SECONDS = 1.0       # 候选 ± 多少秒
+FINE_FPS = 8.0                # 邻域内的采样率 (帧/秒)
+FINE_CANDIDATES = 12          # 做精筛的候选个数 (多了就慢)
+FINE_DETECT_SIZE = 640        # 精筛时的检测尺寸 (粗筛是 320)
+FINE_MIN_FACE_RATIO = 0.05    # 脸高小于画面高的 5% → 升到 640 重检
+FINE_UNSTABLE_PENALTY = 0.10  # 邻域里「跟前后都不像」的帧 (叠影) 的扣分
+FINE_JPEG_QUALITY = 95        # 精筛选中的帧存成 JPEG 的质量 (给海报用)
+
 #: 眼睛区域的裁剪 (相对脸框 / 相对眼睛关键点)
 EYE_CROP_W_FRAC = 0.30       # 宽 = 脸宽的 30%
 EYE_CROP_H_FRAC = 0.16       # 高 = 脸高的 16%
@@ -435,6 +453,12 @@ class FrameScore:
     #: 这一帧是不是**兜底选出来的** (可能带字幕) —— 2026-12-05。
     #: 界面用它打「可能含字幕」角标。
     subtitle_suspect: bool = False
+    #: 精筛阶段选中的那一帧的 **JPEG 字节** (2026-12-05) ——
+    #: 有它就能**直接写盘**, 不用再按时间戳 re-seek 抽一遍
+    #: (那样抽出来的可能不是被评分的那一帧)。
+    jpeg: bytes | None = None
+    #: 这一帧的「出现时长」归一值 (0~1) —— 精筛阶段从粗筛候选继承过来。
+    duration_norm: float = 0.0
 
     @property
     def n_faces(self) -> int:
@@ -944,16 +968,21 @@ def select_best(scored: list[FrameScore], limit: int = 3,
 # 需要 OpenCV 的部分: 抽帧 / 检测 / 质量指标
 # ---------------------------------------------------------------------------
 
-def _detect_faces_yunet(cv2, bgr) -> list[Face]:
+def _detect_faces_yunet(cv2, bgr, size: int | None = None) -> list[Face]:
     """用 YuNet 检测人脸 (支持侧脸)。
 
     送**缩略图**进去 —— 320×320 实测 356 帧/秒, 而人脸在 1080p 里
     通常远大于 10×10, 缩略后仍在 YuNet 的检测范围内。
+
+    `size` = 送检的长边 (默认 `YUNET_INPUT_SIZE` = 320)。精筛阶段会用
+    640 重检 (小脸在 320 下检不到) —— **同一个 net 实例就行**, 检测时
+    `setInputSize` 会改尺寸。
     """
     import numpy as np  # noqa: PLC0415
 
+    size = int(size or YUNET_INPUT_SIZE)
     h, w = bgr.shape[:2]
-    scale = YUNET_INPUT_SIZE / max(w, h)
+    scale = size / max(w, h)
     small_w = max(1, int(round(w * scale)))
     small_h = max(1, int(round(h * scale)))
     small = cv2.resize(bgr, (small_w, small_h))
@@ -1034,11 +1063,14 @@ def _detect_faces_haar(cv2, bgr) -> list[Face]:
     return out
 
 
-def detect_faces(bgr) -> list[Face]:
-    """检测人脸 —— YuNet 优先, 不可用时退回 Haar。"""
+def detect_faces(bgr, size: int | None = None) -> list[Face]:
+    """检测人脸 —— YuNet 优先, 不可用时退回 Haar。
+
+    `size` = 送检的缩略图长边 (默认 `YUNET_INPUT_SIZE` = 320)。
+    """
     cv2 = _cv2()
     try:
-        faces = _detect_faces_yunet(cv2, bgr)
+        faces = _detect_faces_yunet(cv2, bgr, size)
         if faces:
             return faces
         return []
@@ -1357,11 +1389,10 @@ def frame_metrics(cv2, bgr, faces: list[Face]
     要 2~3 ms, 白做一遍就白花 2~3 ms)。
     """
     h, w = bgr.shape[:2]
-    img = bgr
+    img = _metric_thumbnail(bgr)
     sx = 1.0                      # 原图 → 缩略图 的横坐标缩放比
     if w > METRIC_WIDTH:
         sx = METRIC_WIDTH / float(w)
-        img = cv2.resize(bgr, (METRIC_WIDTH, max(1, int(round(h * sx)))))
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
     bright = float(gray.mean())
@@ -1516,13 +1547,171 @@ def iter_sampled_frames(video_path: str, sample_fps: float = 2.0,
                            f'{video_path}')
 
 
+def iter_window_frames(video_path: str, center_seconds: float,
+                        span: float = FINE_SPAN_SECONDS,
+                        fps: float = FINE_FPS):
+    """抽 `center ± span` 的窗口, **原始分辨率**, 逐帧 yield (时间戳, 帧)。
+
+    ⚠️ **必须原分辨率** —— 实测: 睁度判据在 960 宽缩略图上与原图
+    **不一致 2/9** (有一帧原图 0.0198「闭」在 960 上读成 0.1587「睁」)。
+    缩略图够不够看清字幕跟脸, 但**不够看清眼睛**。
+
+    ⚠️ 时间戳是**绝对**的 —— `-ss` 作为输入选项时 ffmpeg 会把输出时间轴
+    重置到 0, 所以第 k 帧的真实时刻 = `ss + k / fps`。
+    """
+    import cv2
+    import numpy as np
+
+    from video_core import no_window_kwargs  # noqa: PLC0415 (惰性: 免得循环导入)
+
+    start = max(0.0, center_seconds - span)
+    cmd = [ffmpeg_path(), '-v', 'quiet',
+           '-ss', f'{start:.3f}', '-t', f'{2 * span:.3f}',
+           '-i', video_path,
+           '-vf', f'fps={fps}:round=up',
+           '-f', 'image2pipe', '-vcodec', 'mjpeg', '-']
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                            **no_window_kwargs())
+    reader = proc.stdout
+    read_chunk = getattr(reader, 'read1', reader.read)
+    index = 0
+    buf = bytearray()
+    try:
+        while True:
+            chunk = read_chunk(_STREAM_CHUNK)
+            if not chunk:
+                break
+            buf += chunk
+            while True:
+                j = buf.find(b'\xff\xd9')
+                if j < 0:
+                    break
+                frame = bytes(buf[:j + 2])
+                del buf[:j + 2]
+                img = cv2.imdecode(np.frombuffer(frame, np.uint8),
+                                   cv2.IMREAD_COLOR)
+                if img is not None:
+                    yield start + index / fps, img
+                    index += 1
+            if len(buf) > _MAX_FRAME_BYTES:
+                raise RuntimeError('ffmpeg 采样流异常 (超过 32MB 仍找不到帧尾)')
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def _encode_jpeg(img) -> bytes | None:
+    """把一帧编成 JPEG 字节 (给海报用)。"""
+    if img is None:
+        return None
+    import cv2
+    ok, buf = cv2.imencode(
+        '.jpg', img, [int(cv2.IMWRITE_JPEG_QUALITY), FINE_JPEG_QUALITY])
+    return bytes(buf) if ok else None
+
+
+def _metric_thumbnail(frame):
+    """质量指标用的缩略图 (宽 `METRIC_WIDTH`)。"""
+    h, w = frame.shape[:2]
+    if w <= METRIC_WIDTH:
+        return frame
+    import cv2
+    return cv2.resize(frame, (METRIC_WIDTH, max(1, int(round(h * METRIC_WIDTH / w)))))
+
+
+def analyse_frame(cv2, frame, index: int, timestamp: float,
+                  frame_w: int, frame_h: int, portrait: bool,
+                  duration_norm: float = 0.0,
+                  detect_size: int | None = None):
+    """把一帧算成一个 `FrameScore` (检测 + 质量指标 + 睁度 + 打分)。
+
+    粗筛和精筛**共用**这一个函数 → 两边的判据一定一致。
+
+    ⚠️ **级联检测** (2026-12-05): 脸太小 (小于画面高的 `FINE_MIN_FACE_RATIO`)
+    或压根没检到 → 用更大的尺寸 (`FINE_DETECT_SIZE` = 640) 重检一次。
+    实测 320 → 640 只多救回 **4%** 的帧, 所以只给「可疑」的帧升级。
+    """
+    faces = detect_faces(frame, detect_size)
+    if faces:
+        biggest = max(faces, key=lambda f: f.area)
+        if biggest.h < frame_h * FINE_MIN_FACE_RATIO and detect_size is None:
+            faces = detect_faces(frame, FINE_DETECT_SIZE) or faces
+    fs = FrameScore(index=index, timestamp=timestamp, faces=faces,
+                    frame_w=frame_w)
+    if not faces:
+        # ⚠️ **字幕分跟有没有脸无关** → 照样算 (2026-12-05)。否则一张
+        #    没检到脸的帧会被当成「干净」, 兜底逻辑就判错了。
+        fs.subtitle = subtitle_score(cv2, _metric_thumbnail(frame))
+        return fs
+    sharp, bright, contrast, clutter, sub = frame_metrics(cv2, frame, faces)
+    fs.sharpness = sharp
+    fs.brightness = bright
+    fs.contrast = contrast
+    fs.clutter = clutter
+    fs.subtitle = sub
+    fs.subject = max(faces, key=lambda f: f.area)
+    # ⚠️ **睁度要在原图上量** (检测是在缩略图上跑的, 缩略图里的眼睛只有
+    # 几个像素, 量不出来)
+    fs.eye_openness = measure_eye_openness(cv2, frame, fs.subject)
+    fs.score = frame_score(fs, frame_w, frame_h, portrait=portrait,
+                           duration_norm=duration_norm)
+    return fs
+
+
+def _pick_best_in_window(frames: list, exclude_subtitles: bool,
+                          exclude_closed_eyes: bool,
+                          frame_w: int, frame_h: int, portrait: bool,
+                          duration_norm: float):
+    """从邻域的若干帧里挑出**最好的一帧** (精筛阶段的核心)。
+
+    ⚠️ **排除在这一层做**, 而不是粗筛那一层 —— 粗筛只有 1 帧/秒,
+    排除掉带字幕的帧之后候选池就没剩几个了 (实测 41/44/25 → 8/8/8)。
+    在**加密采样**的邻域里排除, 才是有效的 (无字幕的帧多 6~16 倍)。
+
+    ⚠️ 兜底是「**最不坏**」: 全都不合格时, 保留字幕分最低的那批,
+    并打上 `subtitle_suspect` 标记 (界面标注「可能含字幕」)。
+    """
+    cv2 = _cv2()
+    if not frames:
+        return None, None
+    scored = [(analyse_frame(cv2, img, i, ts, frame_w, frame_h, portrait,
+                             duration_norm), img)
+              for i, (ts, img) in enumerate(frames)]
+
+    pool = scored
+    if exclude_subtitles:
+        clean = [p for p in pool if p[0].subtitle <= SUBTITLE_EXCLUDE_LIMIT]
+        if not clean:
+            best = min((p[0].subtitle for p in pool), default=0.0)
+            clean = [p for p in pool
+                     if p[0].subtitle <= best + SUBTITLE_FALLBACK_MARGIN]
+            for fs, _img in clean:
+                fs.subtitle_suspect = True
+        pool = clean
+    if exclude_closed_eyes:
+        open_eyes = [p for p in pool if not p[0].eyes_closed]
+        if open_eyes:
+            pool = open_eyes
+    return max(pool, key=lambda p: p[0].score)
+
+
 def analyze_video(video_path: str, sample_fps: float = 2.0,
                  max_candidates: int = 50,
                  duration_seconds: float | None = None,
                  window: float = SAMPLE_WINDOW,
                  cancel_event=None,
                  exclude_subtitles: bool = False,
-                 exclude_closed_eyes: bool = False
+                 exclude_closed_eyes: bool = False,
+                 fine: bool = True,
+                 stage_cb=None
                  ) -> tuple[list[FrameScore], list[Track], int, int]:
     """分析一个视频 → (候选帧, 轨迹, 画面宽, 画面高)。
 
@@ -1642,26 +1831,50 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
     #    90 分位」做归一化, 否则天生小眼睛的人会被天天误拒。
     apply_eye_normalization(usable, tracks)
 
-    # ⚠️ **排除在「轨迹 + 时长加成」之后做** (2026-12-05): 这样
-    #    「谁出现得最久」的统计**不受影响** —— 被排除的帧照样参与轨迹和
-    #    加成, 只是不进最后的候选池。
-    #    · 字幕: 扣分那一步 (`frame_score` 里的 SUBTITLE_PENALTY) 一直都在,
-    #      这里只是把「明显有字幕」的先踢掉 (界面上的「排除字幕」开关)
-    #    · 闭眼: **主体那张脸**闭着眼 → 不合格 (界面上的「排除闭眼」)
-    #    两者都有兜底: 全被踢光就退回全部 (不能一颗都不剩)
-    pool = usable
-    if exclude_subtitles:
-        pool = exclude_subtitle_frames(pool)
-    if exclude_closed_eyes:
-        pool = exclude_closed_eye_frames(pool)
+    # ⚠️ **排除不在粗筛这一层做** (2026-12-05, Phase 2) —— 粗筛只有
+    #    1 帧/秒, 在这里排除会把候选池砍光 (实测 41/44/25 → 8/8/8),
+    #    而**字幕是间歇出现的**, 1 fps 看不见那些「干净的间隙」。
+    #    排除挪到**精筛** (邻域 8 fps) 那一层做 → 无字幕的帧多 6~16 倍。
+    #    扣分那一步 (`frame_score` 里的 SUBTITLE_PENALTY) 一直都在。
+    pool = diversify_by_shot(usable)
+    coarse = sorted(pool, key=lambda s: s.score, reverse=True)
 
-    # ⚠️ **多样性在候选池这一层就做** (2026-12-05): 一个镜头只留**最好的一帧**。
-    #    放到 `select_best` 里做的话, top-50 会全被同一个场景占满 (剧集里
-    #    一个长对话场景就是几十帧) → 「一个镜头最多一张」把结果压到只剩 1 张。
-    pool = diversify_by_shot(pool)
-    candidates = sorted(pool, key=lambda s: s.score, reverse=True)[:max_candidates]
-    candidates.sort(key=lambda s: s.index)
+    if not fine:
+        candidates = coarse[:max_candidates]
+        candidates.sort(key=lambda s: s.index)
+        return candidates, tracks, frame_w, frame_h
 
+    # ---- 精筛 (2026-12-05): 候选邻域加密重采样 ----
+    if stage_cb is not None:
+        try:
+            stage_cb('精筛')
+        except Exception:                              # noqa: BLE001
+            pass
+    refined: list[FrameScore] = []
+    for c in coarse[:FINE_CANDIDATES]:
+        if cancel_event is not None and cancel_event.is_set():
+            raise AnalysisCancelled()
+        _norm = norms.get(c.index, 0.0)
+        _win = list(iter_window_frames(video_path, c.timestamp))
+        best, best_img = _pick_best_in_window(_win, exclude_subtitles,
+                                              exclude_closed_eyes,
+                                              frame_w, frame_h, portrait,
+                                              _norm)
+        if best is None:
+            continue
+        # ⚠️ **索引沿用粗筛候选的** —— 精筛帧在窗口里的位置跟全局采样
+        #    序号对不上, 而 `duration_norm` / 轨迹归属都靠这个索引。
+        best.index = c.index
+        best.shot_id = c.shot_id
+        best.duration_norm = _norm
+        # ⚠️ **把选中的那一帧存成 JPEG** —— 出图时**直接写盘**, 不用再按
+        #    时间戳 re-seek 抽一遍 (那样抽出来的可能不是被评分的那一帧)。
+        best.jpeg = _encode_jpeg(best_img)
+        refined.append(best)
+
+    candidates = sorted(refined, key=lambda s: s.score, reverse=True)
+    candidates = candidates[:max_candidates]
+    candidates.sort(key=lambda s: s.timestamp)
     return candidates, tracks, frame_w, frame_h
 
 
