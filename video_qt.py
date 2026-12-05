@@ -1396,6 +1396,7 @@ def _best_frames_worker(files, output_dir, cancel_event, result_queue,
 
     消息:
       ('best_progress', (done, total, name))     处理到第几个视频
+      ('best_stage', (row, name, stage, done))   现在在处理谁 / 哪个阶段
       ('best_result', (row, [paths], scores))    一个视频的结果
       ('best_failed', (row, reason))              这个视频失败了
       ('best_done', (done, total, cancelled))
@@ -1444,9 +1445,26 @@ def _best_frames_worker(files, output_dir, cancel_event, result_queue,
                     return cand
                 i += 1
 
+    def _stage(row: int, name: str, stage: str) -> None:
+        """报一下「现在在处理哪个视频的哪个阶段」(2026-12-05)。
+
+        以前状态行只有一句「正在分析…」—— 用户既不知道在处理**哪一条**,
+        也不知道到了**哪个阶段**。这里把三个阶段都报出来:
+
+        · `分析` —— 逐帧解码 + 人脸检测 + 打分 (最慢的一段)
+        · `选片` —— 去重 + 排序
+        · `出图` —— 导出原分辨率 PNG
+
+        ⚠️ 视频之间是**并行**的 → 状态行只能显示「最近有动静的那个」。
+        """
+        with lock:
+            done = state['done']
+        result_queue.put(('best_stage', (row, name, stage, done)))
+
     def _run_one(r, info) -> None:
         if cancel_event.is_set():
             return
+        _stage(r, info.title, '分析')
         try:
             cands, tracks, w, h = vp.analyze_video(
                 info.full_path, sample_fps=sample_fps,
@@ -1471,6 +1489,8 @@ def _best_frames_worker(files, output_dir, cancel_event, result_queue,
         if cancel_event.is_set():
             return
 
+        _stage(r, info.title, '选片')
+
         # 「出现时间长」→ 给主体性加权 (analyze_video 里已经算过一次,
         # 这里按**竖屏**的构图中心再算一遍 —— 见 frame_score 的 portrait)
         weight_of = vp.duration_weights(cands, tracks)
@@ -1483,6 +1503,8 @@ def _best_frames_worker(files, output_dir, cancel_event, result_queue,
             rescored.append(fs)
 
         picked = vp.select_best(rescored, limit=limit_per_video)
+
+        _stage(r, info.title, '出图')
 
         # 抽成**原分辨率**的 PNG
         paths: list[str] = []
@@ -1801,8 +1823,9 @@ class PosterPanel(QWidget):
         self.sample_spin.setEnabled(False)
         for labels in self._preview_labels:
             for lbl in labels:
-                lbl.setText('…')
+                # 先图后字 —— `setPixmap` 会清掉文字 (见 _paint_row 的注释)
                 lbl.setPixmap(QPixmap())
+                lbl.setText('…')
         self._thread = threading.Thread(
             target=self._run, daemon=True,
             args=(self._output_dir, self.limit_spin.value(),
@@ -1834,6 +1857,11 @@ class PosterPanel(QWidget):
             done, total, name = msg[1]
             self._dialog._on_poster_progress(done, total, name)
             return True
+        if kind == 'best_stage':
+            row, name, stage, done = msg[1]
+            self._set_row_stage(row, stage)
+            self._dialog._on_poster_stage(name, stage, done)
+            return True
         if kind == 'best_result':
             row, paths, scores = msg[1]
             self._results[row] = list(zip(paths, scores))
@@ -1858,6 +1886,24 @@ class PosterPanel(QWidget):
             return True
         return False
 
+    def _set_row_stage(self, row: int, stage: str) -> None:
+        """把当前阶段写进那一行的**第一个空格子**里 (2026-12-05)。
+
+        状态行只能显示**一个**视频 (视频之间是并行的) → 每一行自己
+        显示自己的阶段, 才看得出「哪几条在动、动到哪一步」。
+
+        只写**第一个**空格 —— 三个格子都写一遍「分析中…」太吵。
+        """
+        if not (0 <= row < len(self._preview_labels)):
+            return
+        labels = self._preview_labels[row]
+        items = self._results.get(row, [])
+        for i, lbl in enumerate(labels):
+            if i < len(items):
+                continue          # 已经有图了 → 往后找
+            lbl.setText(f'{stage}中…')
+            return
+
     def _paint_row(self, row: int) -> None:
         """把某个视频的结果贴到预览区。"""
         labels = self._preview_labels[row]
@@ -1879,8 +1925,12 @@ class PosterPanel(QWidget):
                 else:
                     lbl.setText('读不出')
             else:
-                lbl.setText('…')
+                # ⚠️ **顺序要紧**: `setPixmap` 会**清掉文字** (Qt 的
+                #    QLabel::setPixmap 会 clearContents) → 先图后字,
+                #    「…」这个占位符才真的显示得出来 (以前 setText 在前,
+                #    被 setPixmap 一抹 → 空格子, 什么提示都没有)。
                 lbl.setPixmap(QPixmap())
+                lbl.setText('…')
 
     def enlarge(self, row: int, index: int) -> None:
         """点击预览 → 放大看原图 (从磁盘重读)。"""
@@ -1963,6 +2013,12 @@ class SnapshotDialog(QDialog):
         # _poster_mode = 'snapshot' (默认) | 'poster'
         self._poster_mode = 'snapshot'
         self._poster_panel: PosterPanel | None = None
+        # 人物海报的状态行 (2026-12-05): 进度 + 「现在在处理谁、哪个阶段」
+        self._poster_done = 0            # 已处理完几个视频
+        self._poster_total = len(self._files)
+        self._poster_current = ''        # 当前在处理的视频名
+        self._poster_stage = ''          # 当前阶段 (分析 / 选片 / 出图)
+        self._poster_stopping = False    # 用户点了「停止」→ 状态行别再跳
 
         self.setWindowTitle('定点截图')
         self.setModal(True)
@@ -2167,6 +2223,9 @@ class SnapshotDialog(QDialog):
             return
         if panel._state == 'running':
             panel.cancel()
+            # ⚠️ 「正在停止…」要**压住**后面陆续来的阶段消息 ——
+            #    否则状态行会在「正在停止…」和「正在精选 …」之间来回跳
+            self._poster_stopping = True
             self.status_label.setText('正在停止…')
             return
         out_dir = panel.output_edit.text().strip()
@@ -2174,17 +2233,46 @@ class SnapshotDialog(QDialog):
             QMessageBox.warning(self, '缺少输出地址', '请先选一个输出目录。')
             return
         if panel.start(out_dir):
-            self.status_label.setText('正在分析…')
+            self._poster_done = 0
+            self._poster_total = len(self._files)
+            self._poster_current = ''
+            self._poster_stage = ''
+            self._poster_stopping = False
+            self._update_poster_status()
             self.progress.setRange(0, max(len(self._files), 1))
             self.progress.setValue(0)
 
+    def _update_poster_status(self) -> None:
+        """人物海报的状态行 = 进度 + **现在在处理谁、到哪个阶段**。
+
+        以前只有一句「正在分析…」—— 既不知道在处理**哪一条**视频, 也
+        不知道到了**哪个阶段** (分析 / 选片 / 出图)。
+        """
+        if self._poster_stopping:
+            self.status_label.setText('正在停止…')
+            return
+        text = f'正在精选 {self._poster_done}/{self._poster_total}'
+        if self._poster_current:
+            text += f' ({self._poster_current} · {self._poster_stage})'
+        self.status_label.setText(text)
+
+    def _on_poster_stage(self, name: str, stage: str, done: int) -> None:
+        """worker 报「现在在处理 {name} 的 {stage} 阶段」。"""
+        self._poster_current = name
+        self._poster_stage = stage
+        self._poster_done = done
+        self._update_poster_status()
+
     def _on_poster_progress(self, done: int, total: int, name: str) -> None:
         self.progress.setValue(done)
-        self.status_label.setText(f'正在处理 {done}/{total} ({name})')
+        self._poster_done = done
+        self._poster_total = total
+        self._update_poster_status()
 
     def _on_poster_done(self, done: int, total: int, cancelled: bool) -> None:
         panel = self._poster_panel
         n = sum(len(v) for v in panel._results.values()) if panel else 0
+        self._poster_stopping = False
         if cancelled:
             self.status_label.setText(f'已停止（处理了 {done}/{total}，产出 {n} 张）')
         else:

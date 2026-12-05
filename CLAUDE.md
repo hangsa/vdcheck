@@ -308,6 +308,20 @@ video, **original resolution**.
   "failed"** → no 「没有找到合适的人物画面」 box, and the progress counter
   does not count it. Before this, 停止 only took effect *between* videos, so
   a 1-hour video had to be analysed to the end.
+- **The status line names the video and the stage** (2026-12-05) — the worker
+  emits a **`best_stage`** message at each stage: `分析` (decode + face
+  detect + score — the slow one) / `选片` (dedup + rank) / `出图` (write the
+  full-resolution PNGs). The status line becomes
+  `正在精选 {done}/{total} ({video} · {stage})`.
+  - ⚠️ The videos run **in parallel** → the status line can only show the
+    **most recent** one. That's why **each row shows its own stage** too
+    (`PosterPanel._set_row_stage` writes 「分析中…」 into the row's first
+    empty slot).
+  - ⚠️ `QLabel.setPixmap()` **clears the text** (Qt calls `clearContents`)
+    → the placeholder must be set **pixmap first, text second**, or the
+    `…` never shows and the slot is blank. Same in `start()`.
+  - The 「正在停止…」 line is **held** by a `_poster_stopping` flag — the
+    stage messages that arrive after 停止 must not make the line flicker.
 - **Poster file names are sanitised** (2026-12-05) — the title comes from
   ffprobe metadata and is **free text**: `AC/DC` would add a directory level
   to the output path (unwritable) and `12:34` is illegal on Windows.
