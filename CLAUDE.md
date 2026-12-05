@@ -278,6 +278,26 @@ video, **original resolution**.
   `video_core.safe_base_name()` replaces the Windows-illegal characters with
   `_`, collapses whitespace, strips leading/trailing dots and truncates to
   120 chars.
+- **Portrait (竖屏) is handled in four places** (2026-12-05) — everything
+  below used to assume a landscape frame:
+  1. **Composition centre** — `analyze_video` now derives `portrait =
+     (frame_h > frame_w)` from the first decoded frame and passes it to
+     **every** `frame_score` call, so the vertical golden point is
+     `(0.5, 0.42)` instead of `(0.5, 0.45)`. This matters more than it
+     looks: since the candidate-pool rework (2026-12-05) that score
+     decides **which frames are picked at all**.
+  2. **Poster preview** — `scaledToWidth(320)` on a 1080×1920 poster gives
+     320×**569**, which a 180 px-tall label **clips** (only the middle
+     third was visible). Now scaled with `KeepAspectRatio` → 101×180, the
+     whole poster fits.
+  3. **Enlarge dialog** — 人物海报 enlarges the **original-resolution**
+     image (4K = 3840×2160); putting that into a `QLabel` made the dialog
+     bigger than the screen. `EnlargeDialog._fit_size()` now scales it to
+     fit (no-op for the 640 px snapshots).
+  4. **Snapshot thumbnail cache** — the same `scaledToWidth` pattern made
+     every portrait cell hold 320×569 instead of 101×180 (**10× the
+     memory**). The delegate already scaled to fit when painting, so the
+     display is unchanged.
 - **Quality metrics run on a 960-wide thumbnail** (2026-12-05) —
   `video_poster.METRIC_WIDTH = 960`. They used to run at the **native
   resolution** (Laplacian + Canny over 8.3 Mpx on 4K = **18.6 ms/frame**, 57 %
