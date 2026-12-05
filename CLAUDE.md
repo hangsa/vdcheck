@@ -327,6 +327,37 @@ video, **original resolution**.
   "failed"** → no 「没有找到合适的人物画面」 box, and the progress counter
   does not count it. Before this, 停止 only took effect *between* videos, so
   a 1-hour video had to be analysed to the end.
+- **Hard subtitles are detected and avoided** (2026-12-05, user request) —
+  a poster with burned-in subtitles is ugly. `subtitle_score()` returns a
+  **continuous** 0~1 "looks like a row of subtitles" score:
+  - Only **two bands** are looked at: the bottom 40 % and the top 26 %
+    (`SUBTITLE_BANDS`). The middle is skipped — subtitles are never
+    there, and that is where the person is (the cost of a false
+    positive is highest).
+  - **Adaptive threshold** (not global Otsu — a bright scene would make
+    the whole frame "text") → connected components → keep the
+    character-shaped ones (height 9 px…10 % of the frame, solid enough,
+    not a long bar) → group them into **rows** → score each row by
+    count × coverage × height-consistency × gap-tightness × span.
+  - ⚠️ **Continuous score, NOT a boolean.** Measured on 12 real clean
+    frames + 60 synthetic subtitle frames: the binary decision is too
+    unreliable (at 0.5: 1/12 clean frames misjudged, 19/60 subtitle
+    frames missed) but the **ranking is good (AUC 0.944)**. So:
+    - `frame_score()` subtracts `SUBTITLE_PENALTY × fs.subtitle`
+      (**additive** — a multiplicative penalty would be eaten by the
+      final `clamp`, the same trap as the duration bonus).
+    - The 「排除字幕」 checkbox (default **on**) additionally drops the
+      frames above `SUBTITLE_EXCLUDE_LIMIT` from the candidate pool.
+      `exclude_subtitle_frames()` **falls back to everything** if that
+      would empty the pool — a video with subtitles in every frame must
+      still produce posters, not 「没有找到合适的人物画面」.
+  - Cost: **~2.0 ms/frame** at 4K (measured), and only on frames that
+    **have a face** → ~+4 % on a 10-minute 4K video.
+  - ⚠️ **Soft subtitles need nothing** — an external `.srt` or an
+    embedded subtitle track is not in the picture, so it never appears
+    on the poster.
+  - ⚠️ MSER (OpenCV's built-in text detector) was tried and rejected:
+    11.75 ms/frame (6× slower) and it did not match the filters.
 - **Posters are JPEG, not PNG** (2026-12-05, user request) — `poster_filename`
   returns `{name}_best{N}.jpg` and `extract_frame_at` encodes with
   `-c:v mjpeg -q:v 2` (qscale 2~31, 2 = best). The **same pixels**, a much

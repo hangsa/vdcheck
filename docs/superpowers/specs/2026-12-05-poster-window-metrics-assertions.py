@@ -162,7 +162,7 @@ else:
 
     # (a) 实现确实是在 960 宽上算的
     big = imgs[3840]
-    sharp, bright, contrast, clutter = vp.frame_metrics(cv2, big, [])
+    sharp, bright, contrast, clutter, _sub = vp.frame_metrics(cv2, big, [])
     small = cv2.resize(big, (vp.METRIC_WIDTH,
                              int(round(big.shape[0] * vp.METRIC_WIDTH
                                        / big.shape[1]))))
@@ -188,7 +188,7 @@ else:
 
     # (c) 主体框要跟着缩放 —— 否则背景边缘密度算错
     face = vp.Face(x=1200, y=400, w=900, h=900, score=1.0)
-    _s, _b, _c, clutter_scaled = vp.frame_metrics(cv2, big, [face])
+    _s, _b, _c, clutter_scaled, _sub = vp.frame_metrics(cv2, big, [face])
     # 手工: 框换算到 960 宽的坐标
     sx = vp.METRIC_WIDTH / big.shape[1]
     g2 = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
