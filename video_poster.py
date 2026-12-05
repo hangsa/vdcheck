@@ -25,6 +25,7 @@ OpenCV = Apache 2.0, YuNet = MIT → **可商用**
 from __future__ import annotations
 
 import os
+import math
 import subprocess
 import sys
 import threading
@@ -237,6 +238,30 @@ DURATION_BONUS = 0.12
 #: ⚠️ **原来是「硬过滤掉」** (`is_scene_cut`) → 1 fps 抽样时, 每个镜头的
 #:    第一帧都会被扔掉 (那恰恰是好画面)。现在只**扣分**, 不淘汰。
 TRANSITION_PENALTY = 0.10
+
+#: **侧脸**的判定与惩罚 (2026-12-05)
+#:
+#: 两个信号 (都只用 YuNet 的 5 个关键点, 与分辨率无关):
+#:
+#: 1. **眼距 / 脸框宽度** —— 脸转过去时两只眼在画面上越靠越近。
+#:    正脸约 0.33~0.50, 侧脸约 0.15。
+#: 2. **鼻-嘴距 / 眼距** —— 侧脸时鼻子和嘴在画面上被拉得很开。
+#:
+#: 实测 (3 段真实剧集素材, 用户逐张看过):
+#:
+#: | | 用户标「质量不佳」的两张侧脸 | 用户说「尚可」的 |
+#: |---|---|---|
+#: | 眼距/脸宽 | **0.15 / 0.16** | ≥ 0.28 |
+#: | 鼻-嘴距/眼距 | **2.39 / 2.38** | ≤ 1.09 |
+#:
+#: → 两个信号**合并**取更严重的那个 (分得都干净, 互为保险)。
+#:
+#: ⚠️ 侧脸当海报不好看 —— 认不出是谁, 而且五官会变形。
+PROFILE_EYE_RATIO_MAX = 0.28    # 眼距/脸宽 高于它 = 正脸, 不扣分
+PROFILE_EYE_RATIO_MIN = 0.18    # 低于它 = 完全侧过去
+PROFILE_NOSE_MOUTH_MIN = 1.40   # 鼻-嘴距/眼距 高于它 = 侧过去了
+PROFILE_NOSE_MOUTH_MAX = 2.20   # 达到它 = 扣满
+PROFILE_PENALTY = 0.25
 
 # ---------------------------------------------------------------------------
 # 闭眼检测 (2026-12-05) —— 「画面里的人是不是全都闭着眼」
@@ -559,6 +584,55 @@ def shot_score(face_h_ratio: float) -> float:
     return SUBJECT_SHOT_MAX_FLOOR + (SUBJECT_SHOT_HARD_FLOOR - SUBJECT_SHOT_MAX_FLOOR) * _smoothstep(t)
 
 
+def profile_score(face: Face | None) -> float:
+    """侧脸程度 (0~1): 1 = 完全侧过去 (2026-12-05)。
+
+    用两个只用 YuNet 关键点的信号 (与分辨率无关):
+
+    1. **眼距 / 脸框宽度** —— 脸转过去时两只眼在画面上越靠越近
+       (正脸 0.33~0.50, 侧脸 ~0.15)
+    2. **鼻-嘴距 / 眼距** —— 侧脸时鼻子和嘴在画面上被拉得很开
+       (正脸 ≤ 1.09, 侧脸 ~2.38)
+
+    实测 (3 段真实剧集素材, 用户逐张看过): 两个信号**都**把用户标为
+    「质量不佳」的两张侧脸跟「尚可」的那些分得干干净净 → **合并**取
+    更严重的那个。
+
+    ⚠️ 判不出来 (没关键点) → 0 (不扣分, 保守)。
+    """
+    if face is None or not face.landmarks or len(face.landmarks) < 5:
+        return 0.0
+    if face.w <= 0:
+        return 0.0
+    r, l, nose, m1, m2 = face.landmarks[:5]
+    eye_dist = math.hypot(r[0] - l[0], r[1] - l[1])
+    if eye_dist <= 0:
+        return 0.0
+
+    # 信号 1: 眼距 / 脸宽
+    eye_ratio = eye_dist / float(face.w)
+    if eye_ratio >= PROFILE_EYE_RATIO_MAX:
+        a = 0.0
+    elif eye_ratio <= PROFILE_EYE_RATIO_MIN:
+        a = 1.0
+    else:
+        a = ((PROFILE_EYE_RATIO_MAX - eye_ratio)
+             / (PROFILE_EYE_RATIO_MAX - PROFILE_EYE_RATIO_MIN))
+
+    # 信号 2: 鼻-嘴距 / 眼距
+    mouth_mid = ((m1[0] + m2[0]) / 2.0, (m1[1] + m2[1]) / 2.0)
+    nm = math.hypot(nose[0] - mouth_mid[0], nose[1] - mouth_mid[1]) / eye_dist
+    if nm <= PROFILE_NOSE_MOUTH_MIN:
+        b = 0.0
+    elif nm >= PROFILE_NOSE_MOUTH_MAX:
+        b = 1.0
+    else:
+        b = ((nm - PROFILE_NOSE_MOUTH_MIN)
+             / (PROFILE_NOSE_MOUTH_MAX - PROFILE_NOSE_MOUTH_MIN))
+
+    return max(a, b)
+
+
 def subject_score(face: Face | None, frame_h: int, n_faces: int) -> float:
     """主体性分 (0~1)。
 
@@ -621,6 +695,8 @@ def frame_score(fs: FrameScore, frame_w: int, frame_h: int,
     total += DURATION_BONUS * max(0.0, min(1.0, duration_norm))
     # 转场/运镜 → 软惩罚 (原来是把帧**直接丢掉**, 见 `TRANSITION_PENALTY`)
     total -= TRANSITION_PENALTY * max(0.0, 1.0 - (fs.scene_corr or 1.0))
+    # 侧脸 → 扣分 (2026-12-05): 侧脸当海报认不出是谁
+    total -= PROFILE_PENALTY * profile_score(fs.subject)
     return max(0.0, total)
 
 

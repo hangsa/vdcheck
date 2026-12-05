@@ -347,6 +347,13 @@ video, **original resolution**.
     - ⚠️ **Diversity is applied at the pool level** (`diversify_by_shot`):
       one frame per shot. Doing it later (in `select_best`) lets the top-50
       be monopolised by one long scene → again only 1 poster.
+  - ⚠️ **侧脸 is penalised** (`profile_score`, 2026-12-05) — a profile
+    shot is not a poster: you cannot tell who it is and the features
+    distort. Two signals from YuNet's 5 landmarks, the worse one wins:
+    **eye distance / face width** (frontal 0.33–0.50, profile ≈ 0.15) and
+    **nose-to-mouth / eye distance** (frontal ≤ 1.09, profile ≈ 2.38).
+    Measured on 19 real frames the user graded by hand: both profiles
+    caught, **zero false positives** on the other 17.
   - ⚠️ **Across shots, only the time interval is checked** (`_too_close`) —
     the geometric test (subject position + area) wrongly rejects the same
     face in a different shot (measured: 6 of 8 candidates were the same face

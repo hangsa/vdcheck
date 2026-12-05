@@ -691,6 +691,9 @@ def detect_black_bars(video_path: str) -> tuple[int, int, int, int] | None:
 | `SCORE_WEIGHTS['brightness']` | **0.10** | P1 | 原 0.15 |
 | `DURATION_BONUS` | 0.12 | P1 | 旧「乘 1.0~1.5」删除 |
 | `TRANSITION_PENALTY` | 0.10 | P1 | 旧「硬过滤」删除 |
+| `PROFILE_EYE_RATIO_MAX` / `_MIN` | 0.28 / 0.18 | P1b | 侧脸：眼距/脸宽 |
+| `PROFILE_NOSE_MOUTH_MIN` / `_MAX` | 1.40 / 2.20 | P1b | 侧脸：鼻-嘴距/眼距 |
+| `PROFILE_PENALTY` | 0.25 | P1b | 侧脸扣分 |
 | `EYE_RELATIVE_RATIO` | 0.35 | P1 | |
 | `EYE_CLOSED_THRESHOLD` | 0.04 | P1 | 〔暂定〕Phase 0 重标 |
 | `FINE_SPAN_SECONDS` | 1.0 | P2 | |
