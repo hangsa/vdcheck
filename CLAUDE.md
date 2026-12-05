@@ -238,12 +238,20 @@ video, **original resolution**.
 - **Algorithm — three stages** (`video_poster.analyze_video`):
   1. **Coarse filter** (every sampled frame, no tracking): ffmpeg `-vf fps=N`
      sampling (**drops frames during decode**) → YuNet face detection → quality
-     metrics → scene-cut detection → top **50** candidates.
-  2. **Tracking** (only those 50): track along the timeline → accumulate each
-     track's **on-screen duration** → the longest one is the **main character**.
-     Tracking only the candidates (not every frame) costs **0.2 s** instead of
-     0.6 min — same accuracy.
-  3. **Select**: duration weight + composition/quality score → sort → dedup → top N.
+     metrics → scene-cut detection.
+  2. **Tracking** (over **every** frame that has a face): track along the
+     timeline → accumulate each track's **on-screen duration** → the longest
+     one is the **main character**.
+  3. **Select**: duration weight + composition/quality score → sort → dedup →
+     top N.
+  - ⚠️ **The order of stages 2/3 was changed on 2026-12-05**: it used to cut
+    the top **50** by the score *without* the duration bonus and then build
+    the tracks from **those 50 only** → the 「who is on screen longest」
+    statistic only existed inside those 50 frames, so a character who is on
+    screen the whole time but scores poorly on composition/quality could
+    **never** be picked. Now the tracks are built over **all** frames with a
+    face, the duration bonus is applied, and only then is the top-N cut made.
+    `video_poster.duration_weights()` is the shared helper.
   - Scoring weights: 主体性 0.30 / 清晰度 0.20 / 构图 0.15 / 亮度 0.15 /
     对比度 0.10 / 干净度 0.10, then × the duration bonus (up to +50 %).
   - 「画面干净」 = 背景不杂乱 (Canny edge density **outside** the subject box)
@@ -254,6 +262,22 @@ video, **original resolution**.
     < 25 % of the width **and** area ratio 0.5~2.0 → same person. Without the
     5 s rule, a character who leaves for 10 s counts as two people and the
     「longest on screen」 statistic is worthless.
+    - ⚠️ Since the tracks now cover **all** frames (not 50), `merge_tracks`
+      prunes the tracks that are **too old to merge with** (the gap rule
+      already excludes them) — O(n²) → O(n × the recent few). The merge
+      *result* is unchanged (the first match in insertion order still wins).
+- **「停止」works during the analysis** (2026-12-05) — `analyze_video` takes a
+  `cancel_event` and checks it every 32 frames (~0.1 s at 4K) →
+  raises `AnalysisCancelled`. The worker treats that as **"cancelled", not
+  "failed"** → no 「没有找到合适的人物画面」 box, and the progress counter
+  does not count it. Before this, 停止 only took effect *between* videos, so
+  a 1-hour video had to be analysed to the end.
+- **Poster file names are sanitised** (2026-12-05) — the title comes from
+  ffprobe metadata and is **free text**: `AC/DC` would add a directory level
+  to the output path (unwritable) and `12:34` is illegal on Windows.
+  `video_core.safe_base_name()` replaces the Windows-illegal characters with
+  `_`, collapses whitespace, strips leading/trailing dots and truncates to
+  120 chars.
 - **Quality metrics run on a 960-wide thumbnail** (2026-12-05) —
   `video_poster.METRIC_WIDTH = 960`. They used to run at the **native
   resolution** (Laplacian + Canny over 8.3 Mpx on 4K = **18.6 ms/frame**, 57 %
