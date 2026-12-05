@@ -799,6 +799,7 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
     scored: list[FrameScore] = []
     prev_small = None
     frame_w = frame_h = 0
+    portrait = False
     raw_by_index: dict[int, tuple] = {}
 
     frames_iter = iter_sampled_frames(video_path, sample_fps, start, span)
@@ -810,6 +811,11 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
                 raise AnalysisCancelled()
             if frame_w == 0:
                 frame_h, frame_w = frame.shape[:2]
+                # ⚠️ **竖屏用竖屏的构图中心** (2026-12-05): 以前这里一律
+                # 按横屏算 (人物海报的「人物在画面中央」判断), 竖屏视频的
+                # 主体位置被按错的黄金点打分 —— 而这个分现在直接决定
+                # **选哪一帧**, 偏差很实。
+                portrait = frame_h > frame_w
             small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (160, 90))
             corr = 1.0
             if prev_small is not None:
@@ -827,7 +833,7 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
                 fs.contrast = contrast
                 fs.clutter = clutter
                 fs.subject = max(faces, key=lambda f: f.area)
-                fs.score = frame_score(fs, frame_w, frame_h)
+                fs.score = frame_score(fs, frame_w, frame_h, portrait=portrait)
             scored.append(fs)
             if fs.subject is not None:
                 raw_by_index[index] = (fs.subject.x, fs.subject.y,
@@ -846,7 +852,7 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
     # 时长加成 → 按**最终分**取 top N 候选
     weights = duration_weights(usable, tracks)
     for s in usable:
-        s.score = frame_score(s, frame_w, frame_h,
+        s.score = frame_score(s, frame_w, frame_h, portrait=portrait,
                               duration_weight=weights.get(s.index, 1.0))
     candidates = sorted(usable, key=lambda s: s.score, reverse=True)[:max_candidates]
     candidates.sort(key=lambda s: s.index)

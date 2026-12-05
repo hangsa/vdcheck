@@ -720,8 +720,12 @@ class SnapshotDelegate(QStyledItemDelegate):
         full = QPixmap(path)
         if full.isNull():
             return False
-        self._pixmaps[(row, col)] = full.scaledToWidth(
-            SNAPSHOT_MEM_W, Qt.SmoothTransformation)
+        # ⚠️ **装进** 320x180 的框, 不是「缩到同样宽」 (2026-12-05):
+        # 竖屏截图 (640x1138) 缩到 320 宽是 569 高 —— 每格多存 3 倍内存
+        # (画的时候 delegate 还是会按比例缩到格子里, 显示效果一样)。
+        self._pixmaps[(row, col)] = full.scaled(
+            SNAPSHOT_MEM_W, SNAPSHOT_MEM_H, Qt.KeepAspectRatio,
+            Qt.SmoothTransformation)
         return True
 
     def thumbnail(self, row: int, col: int) -> QPixmap | None:
@@ -879,6 +883,19 @@ class EnlargeDialog(QDialog):
     不复用网格里那张 320px 缩略图 (省内存, 产品文档 §6 #25/#26)。
     """
 
+    @staticmethod
+    def _fit_size() -> tuple[int, int]:
+        """能放进屏幕的最大尺寸 (左右留 10%, 上下留 20%)。
+
+        屏幕取不到时给个保守的默认值。
+        """
+        screen = QApplication.primaryScreen()
+        if screen is None:
+            return 1600, 900
+        avail = screen.availableGeometry()
+        return (max(320, int(avail.width() * 0.9)),
+                max(240, int(avail.height() * 0.8)))
+
     def __init__(self, parent, image_path: str, title: str):
         super().__init__(parent)
         self.setWindowTitle(title)
@@ -893,6 +910,15 @@ class EnlargeDialog(QDialog):
         self._pixmap = QPixmap(image_path)
         label = QLabel()
         if not self._pixmap.isNull():
+            # ⚠️ **大图要缩到屏幕放得下** (2026-12-05): 「人物海报」放大看
+            # 的是**原分辨率**的图 (4K 就是 3840x2160, 竖屏 1080x1920) ——
+            # 直接塞进 QLabel 会把弹窗撑到屏幕外, 图还被裁掉。
+            # 定点截图那边是 640px 的小图, 缩放是空操作, 行为不变。
+            max_w, max_h = self._fit_size()
+            if (self._pixmap.width() > max_w
+                    or self._pixmap.height() > max_h):
+                self._pixmap = self._pixmap.scaled(
+                    max_w, max_h, Qt.KeepAspectRatio, Qt.SmoothTransformation)
             label.setPixmap(self._pixmap)
         label.setAlignment(Qt.AlignCenter)
         root.addWidget(label)
@@ -1358,7 +1384,9 @@ def _existing_worker(files, output_dir, cancel_event, result_queue):
             # 图坏了 → 当作没有 (留空), 不报错
             result_queue.put(('existing_empty', (r, c)))
             continue
-        image = image.scaledToWidth(SNAPSHOT_MEM_W, Qt.SmoothTransformation)
+        # 同上: 装进框里 (竖屏别按宽度缩) —— 见 set_thumbnail
+        image = image.scaled(SNAPSHOT_MEM_W, SNAPSHOT_MEM_H,
+                             Qt.KeepAspectRatio, Qt.SmoothTransformation)
         result_queue.put(('existing_cell', (r, c, image, sf.path)))
         matched += 1
         report('load', matched, total_load, files[r].title)
@@ -1397,8 +1425,14 @@ class PosterPanel(QWidget):
       · 底部: 状态行 + 进度条 (复用弹窗的)
     """
 
-    #: 预览缩略图的宽度 (内存里只留这个尺寸, 放大时从磁盘重读原图)
+    #: 预览缩略图的尺寸 (内存里只留这个尺寸, 放大时从磁盘重读原图)
+    #:
+    #: ⚠️ **缩略图要「装进」这个框, 不是「缩到同样宽」** (2026-12-05):
+    #: `scaledToWidth(320)` 遇到**竖屏**海报 (1080x1920) 会变成 320x569,
+    #: 塞进 180px 高的格子 → **上下被裁掉, 只剩中间三分之一**。
+    #: 改成按比例「装下」→ 竖屏是 101x180 (整张都在, 只是窄)。
     PREVIEW_W = 320
+    PREVIEW_H = 180
 
     def __init__(self, parent, files: list[VideoInfo], output_dir: str,
                  dialog=None):
@@ -1485,7 +1519,7 @@ class PosterPanel(QWidget):
     def _make_slot(self, row: int, slot: int) -> QLabel:
         """造一个预览格 (缩略图 + 点击放大)。"""
         lbl = QLabel('…')
-        lbl.setFixedSize(self.PREVIEW_W, 180)
+        lbl.setFixedSize(self.PREVIEW_W, self.PREVIEW_H)
         lbl.setAlignment(Qt.AlignCenter)
         lbl.setStyleSheet('QLabel { background: #2a2a2a; color: #888; }')
         # 点击 → 放大 (和定点截图的格子一个交互)
@@ -1623,8 +1657,12 @@ class PosterPanel(QWidget):
                 path, score = items[i]
                 pix = QPixmap(path)
                 if not pix.isNull():
-                    scaled = pix.scaledToWidth(self.PREVIEW_W,
-                                               Qt.SmoothTransformation)
+                    # 按比例**装进**预览框 (不是「缩到同样宽」) ——
+                    # 竖屏海报 (1080x1920) 缩到 320 宽是 569 高, 直接塞进
+                    # 180px 的格子会被裁掉上下 (只剩中间三分之一)。
+                    scaled = pix.scaled(self.PREVIEW_W, self.PREVIEW_H,
+                                        Qt.KeepAspectRatio,
+                                        Qt.SmoothTransformation)
                     lbl.setPixmap(scaled)
                     lbl.setToolTip(
                         f'{os.path.basename(path)}\n评分 {score * 100:.1f}')
