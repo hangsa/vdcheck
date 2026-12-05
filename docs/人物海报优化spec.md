@@ -1,0 +1,570 @@
+# 人物海报 —— 优化 spec
+
+> **依据**：[`人物海报优化方案.md`](人物海报优化方案.md)（审查核对 + 设计取舍）
+> **施行计划**：[`人物海报优化实施计划.md`](人物海报优化实施计划.md)（任务分解 + 闸门）
+> **现状说明**：[`人物海报.md`](人物海报.md)
+> **状态**：待实施。规格里的每一条都带 **断言 id**，实施时按 id 写断言脚本。
+
+---
+
+## 0. 怎么读这份 spec
+
+- 每条规格都有 **断言 id**（`P1-xxx` / `P2-xxx` / `P3-xxx`），断言脚本按 id 命名，
+  失败时能一眼看出是哪条规格被违反。
+- 标 **〔暂定〕** 的数值是**可以翻转的**（阈值类），翻转时要同步改断言脚本。
+- 标 **〔已定〕** 的是**行为契约**，改动要重新走一遍评审。
+
+### 0.1 决策记录（2026-12-05）
+
+| # | 决策 | 取舍 | 备注 |
+|---|---|---|---|
+| D1 | 闭眼判据 | **主体那张脸闭眼就拒**（= 审查选项 b） | 用户原话是「全都闭眼」，那是**更松**的规则；选项 (c) 在逻辑上**等价于 (b)**（全员闭 ⇒ 主体也闭） |
+| D2 | 主体性判据 | **景别（脸高占画面高）**，零依赖 | 〔暂定〕分档 0.08 / 0.28 / 0.42 |
+| D3 | 黑边 | 指标按有效画面算；**出图裁不裁做成开关，默认关** | 裁了画面比例会变 |
+| D4 | 台标 / 水印 | 算「画面不干净」 | 〔暂定〕本期只识别 + 标注，不做自动裁角 |
+| D5 | 采样率滑块 | 改名为「**粗筛**采样率」，精筛固定 8 fps | |
+| D6 | 评测集 | **需要用户素材** → Phase 0 卡在素材上；**Phase 1 不依赖它** | 阈值取值要等 Phase 0 |
+
+### 0.2 不变量（改动时不能破坏）
+
+1. `import video_poster` **在没装 OpenCV 的机器上也必须成功**。
+2. 人物海报**只能**通过 `video_core.no_window_kwargs()` 起子进程（Windows 不弹黑框）。
+3. `poster_filename` 的扩展名必须与实际编码器一致（`.jpg` ↔ mjpeg）。
+4. 采样用 `-vf fps=N:round=up`（`round=near` 会让评分帧和海报不是同一帧）。
+5. 输出目录**只在真正写文件时**创建；扫描 / 浏览 / 打开面板一律不建目录。
+6. `analyze_video` 的 `cancel_event` 每 32 帧查一次（取消延迟 < 0.2 秒）。
+
+---
+
+## 1. Phase 1 · 纯逻辑修正
+
+> 不动采样架构、不引入新依赖。全部是 `video_poster.py` 里的纯函数 + 一处数据结构。
+
+### 1.1 主体性：面积占比 → 景别
+
+**为什么**：脸框面积在横屏 16:9 下最多占画面 42%，**够不到 50% 的上限**；
+而真正在打分的下限 3%（= 脸高 26.7%）把全身 / 中景打死。主体性现在
+**随脸变大而单调升高**，跟「别选怼脸」正好相反（`人物海报优化方案.md` §2.1）。
+
+**新常量**（`video_poster.py`）：
+
+```python
+#: 主体「脸高占画面高」的合理区间 (2026-12-05, 主体性改判**景别**)
+#:
+#: ⚠️ **为什么不用面积占比**: 主体框是**脸框** (`max(faces, key=area)`),
+#:    脸框面积在横屏 16:9 下最多只占画面 42% —— 「面积上限 50%」永远
+#:    达不到, 而「面积下限 3%」= 脸高 26.7% → **全身/中景全被打死**
+#:    (实测: 全身 8% → 主体性 0.33, 怼脸 60% → 1.00)。
+#:    景别 (脸高占比) 是**可达的、可解释的**, 且直接对应
+#:    「这张海报能不能一眼看出是谁」。
+SUBJECT_MIN_FACE_H_RATIO = 0.08     # 下限: 远景/全身 的分界
+SUBJECT_MAX_FACE_H_RATIO = 0.28     # 上限: 特写/怼脸 的分界
+SUBJECT_SHOT_RAMP = 1.5            # 两头平滑过渡的跨度系数
+SUBJECT_SHOT_MIN_FLOOR = 0.80      # 远景/全身 的**下限**分 (不是 0!)
+SUBJECT_SHOT_MAX_FLOOR = 0.45      # 怼脸 (ramp 末端) 的分
+SUBJECT_SHOT_HARD_FLOOR = 0.30     # 脸占满整幅画面 时的分
+```
+
+**新函数**：
+
+```python
+def shot_score(face_h_ratio: float) -> float:
+    """景别分 (0~1): 脸高占画面高的比例 → 「这张海报能不能看出是谁」。
+
+    分段 (全部用 smoothstep, **每个接缝斜率都是 0** → C¹ 连续):
+
+    | 脸高占比 r | 区间 | 景别分 |
+    |---|---|---|
+    | 0 → MIN/1.5 (0.0533) | 尾段 | 0 → 0.80 (smoothstep) |
+    | 0.0533 → MIN (0.08) | 斜坡 | 0.80 → 1.00 |
+    | MIN → MAX (0.28) | **甜区** | **1.00** |
+    | MAX → MAX×1.5 (0.42) | 斜坡 | 1.00 → 0.45 |
+    | 0.42 → 1.0 | 尾段 | 0.45 → 0.30 |
+
+    ⚠️ 下限**不是 0** —— 全身/远景是**合法的海报**, 不该打死 (旧实现
+    给它 0.31, 现在给 0.86)。
+    """
+```
+
+**`subject_score` 改签名**：`subject_score(face, frame_h, n_faces)` ——
+**去掉 `frame_w`**（面积占比不再需要它）。调用点只有 `frame_score` 和断言脚本。
+
+```python
+def subject_score(face: Face | None, frame_h: int, n_faces: int) -> float:
+    if face is None or frame_h <= 0:
+        return 0.0
+    shot = shot_score(face.h / float(frame_h))
+    if n_faces <= 0:      count = 0.0
+    elif n_faces <= 2:    count = 1.0
+    else:                 count = max(0.0, 1.0 - (n_faces - 2) * 0.25)
+    return shot * 0.7 + count * 0.3
+```
+
+**预期值**（1 张脸）：
+
+| 脸高占比 | 景别项 | 主体性 | 旧主体性（面积占比） |
+|---|---|---|---|
+| 5.3%（全身） | 0.800 | **0.860** | 0.313 |
+| 8% | 1.000 | **1.000** | 0.331 |
+| 20% | 1.000 | **1.000** | 0.497 |
+| 28% | 1.000 | **1.000** | 1.000 |
+| 42%（怼脸） | 0.450 | **0.615** | 1.000 |
+| 60%（怼脸） | 0.416 | **0.591** | 1.000 |
+
+**断言**：
+
+| id | 断言 |
+|---|---|
+| `P1-SHOT-01` | 景别项在 5 个接缝处的斜率都 ≈ 0（C¹ 连续） |
+| `P1-SHOT-02` | 脸高 5.3% → 景别项 0.80；脸高 42% → 0.45；脸高 1.0 → 0.30 |
+| `P1-SHOT-03` | 脸高 8%~28% → 景别项恒为 1.0（甜区） |
+| `P1-SHOT-04` | 脸高 5% 的全身镜头 → 主体性 ≥ 0.80（**旧实现 0.31**） |
+| `P1-SHOT-05` | 脸高 45% 的怼脸 → 主体性 ≤ 0.65（**旧实现 1.00**） |
+| `P1-SHOT-06` | 脸数项不变：3 张脸比 1 张脸低 0.25 × 0.3 |
+| `P1-SHOT-07` | `subject_score` 新签名只收 3 个参数（旧的 4 参调用必须 TypeError） |
+
+### 1.2 评分函数：排序用**未截断**的分
+
+**为什么**：现在 `(加权和 − 字幕扣分) × 时长加成` 最后 `min(1.0, …)`，而加权和的
+理论上限**正好是 1.00** → 时长加成**只在质量分 < 0.667 时有效**（质量越好加成越
+没用）；字幕扣分在满分帧上被压成 **0**（`人物海报优化方案.md` §2.2 / §2.3）。
+
+**新常量**：
+
+```python
+#: 打分权重 (2026-12-05) —— 收进字典, 便于按评测集调整
+SCORE_WEIGHTS = {
+    'subject':     0.30,
+    'sharpness':   0.20,
+    'composition': 0.15,
+    'brightness':  0.15,
+    'contrast':    0.10,
+    'cleanliness': 0.10,
+}
+
+SUBTITLE_PENALTY = 0.35     # 加性扣分 (原 0.30)
+DURATION_BONUS = 0.12       # 加性加成 (原「乘 1.0~1.5」)
+TRANSITION_PENALTY = 0.10   # 转场/运镜的软惩罚 (原「硬过滤掉」)
+```
+
+**新 `frame_score`**：
+
+```python
+def frame_score(fs: FrameScore, frame_w: int, frame_h: int,
+                portrait: bool = False, duration_norm: float = 0.0) -> float:
+    """给一帧打总分。
+
+    ⚠️ **上限不截断** —— 截断会把「时长加成」和「字幕扣分」吃掉
+       (见 `人物海报优化方案.md` §2.2/§2.3)。只有**下限**截到 0。
+    ⚠️ `duration_norm` 是 0~1 的**归一化**时长 (旧参数 `duration_weight`
+       是 1.0~1.5 的乘数) —— 参数**改名**, 含义不同, 旧调用必须改。
+    """
+    if fs.subject is None:
+        return 0.0
+    total = (SCORE_WEIGHTS['subject'] * sub
+             + SCORE_WEIGHTS['sharpness'] * sharp
+             + ... )
+    total -= SUBTITLE_PENALTY * (fs.subtitle or 0.0)
+    total += DURATION_BONUS * max(0.0, min(1.0, duration_norm))
+    total -= TRANSITION_PENALTY * max(0.0, 1.0 - (fs.scene_corr or 1.0))
+    return max(0.0, total)        # ← 下限截断, **上限不截断**
+```
+
+**`duration_weights` → `duration_norm`**：返回值从 1.0~1.5 改成 **0.0~1.0**
+（该帧所属轨迹的时长 / 最长轨迹的时长）。函数**改名** → 旧调用必须改。
+
+**断言**：
+
+| id | 断言 |
+|---|---|
+| `P1-SCORE-01` | 质量分 0.9 + 时长归一 1.0 的帧，比质量分 0.9 + 归一 0.0 的帧**高 0.12**（旧实现只高 0.10） |
+| `P1-SCORE-02` | 质量分 1.0 的帧，扣 0.35 字幕分后**严格小于**同质量分的干净帧（旧实现**完全相等**） |
+| `P1-SCORE-03` | `frame_score` 的返回值**可以 > 1.0**（质量 1.0 + 加成 0.12 = 1.12） |
+| `P1-SCORE-04` | 分数**不会小于 0** |
+| `P1-SCORE-05` | `duration_norm` 的返回值范围是 0.0~1.0（不是 1.0~1.5） |
+| `P1-SCORE-06` | 转场软惩罚：`scene_corr` 从 1.0 掉到 0.3 → 分数下降 0.07（**不是被丢弃**） |
+
+### 1.3 转场：从「淘汰项」改成「分组项 + 软惩罚」
+
+**为什么**：现在 `usable` 里直接 `not is_scene_cut(corr)` → **每个镜头的第一帧
+被丢掉**（那往往是最好的一帧），而真正的叠影/淡入淡出帧反而抓不到。
+
+**新常量**：`SHOT_CUT_THRESHOLD = 0.55` 〔暂定〕（旧的 `is_scene_cut` 阈值 0.7
+是按「宁可漏掉好画面」定的，现在用来**分组**可以宽松一点）。
+
+**新函数**：
+
+```python
+def build_shots(frames: list[FrameScore]) -> None:
+    """就地给每帧写 `shot_id` —— 镜头分组 (2026-12-05)。
+
+    与上一帧的相关性 < `SHOT_CUT_THRESHOLD` → 开一个新镜头。
+
+    ⚠️ **不再用它淘汰帧** —— 以前 `is_scene_cut` 把「每个镜头的第一帧」
+    直接丢掉, 而那恰恰是好画面。现在只用来**分组** (去重时「一个镜头
+    最多出一张」)。
+    """
+```
+
+**删除**：`is_scene_cut()`（被 `build_shots` 取代）。`video_core` 的 seam 列表
+和 `CLAUDE.md` 同步更新。
+
+**断言**：
+
+| id | 断言 |
+|---|---|
+| `P1-SHOT-10` | `build_shots` 把相关性 0.9 / 0.9 / 0.3 / 0.9 的四帧分成 2 个镜头 |
+| `P1-SHOT-11` | **转场帧不再被淘汰**：`scene_corr=0.2` 的帧仍在候选池里 |
+| `P1-SHOT-12` | `is_scene_cut` 不再存在（`hasattr(vp, 'is_scene_cut') is False`） |
+
+### 1.4 去重：先分镜头 + 最小时间间隔
+
+**新常量**：`DEDUP_MIN_INTERVAL = 3.0`（秒）〔暂定〕。
+`DEDUP_METRIC_PX = 20` / 面积比 1.35 **保留**（同镜头内用）。
+
+**改动**：
+
+```python
+def frames_similar(a: FrameScore, b: FrameScore,
+                    min_interval: float = DEDUP_MIN_INTERVAL) -> bool:
+    """两帧是不是「几乎一样」。
+
+    ⚠️ **删掉了旧的「时间差 < 0.5 秒」分支** —— 采样间隔恒为 1/采样率,
+       在 ≤2 帧/秒 下那个分支**永远不触发** (死代码)。现在用
+       `DEDUP_MIN_INTERVAL` (3 秒) 作为**真正的**最小间隔。
+    """
+    if a.subject is None or b.subject is None:
+        return False
+    if abs(a.timestamp - b.timestamp) < min_interval:
+        return True
+    ... 主体位移 (960 画布) + 面积比 (不变)
+```
+
+```python
+def select_best(scored, limit=3, ...) -> list[FrameScore]:
+    ...
+    used_shots: set[int] = set()
+    for cand in ordered:
+        if cand.shot_id in used_shots:      # ← 新增: 一个镜头最多一张
+            continue
+        if any(frames_similar(cand, c) for c in chosen):
+            continue
+        chosen.append(cand)
+        used_shots.add(cand.shot_id)
+```
+
+**断言**：
+
+| id | 断言 |
+|---|---|
+| `P1-DEDUP-01` | 同一镜头（`shot_id` 相同）的两帧 → `select_best` 只选一张 |
+| `P1-DEDUP-02` | 时间差 2 秒 → 判相似（新的 3 秒最小间隔生效） |
+| `P1-DEDUP-03` | 时间差 4 秒 + 主体没动 + 面积比 1.0 → 判相似（位移/面积规则仍在） |
+| `P1-DEDUP-04` | 4K 下位移 40 px → 仍判相似（`DEDUP_METRIC_PX` 的行为不变） |
+| `P1-DEDUP-05` | 「时间差 < 0.5 秒」的旧死代码**不再存在于实现里** |
+
+### 1.5 字幕：兜底改「最不坏」
+
+**为什么**：现在的兜底是「全被排除就退回全部」→ 会输出带字幕的海报，而
+「无字幕」是硬需求。
+
+**新常量**：`SUBTITLE_FALLBACK_MARGIN = 0.15`〔暂定〕。
+
+```python
+def exclude_subtitle_frames(frames: list[FrameScore],
+                            limit: float = SUBTITLE_EXCLUDE_LIMIT
+                            ) -> list[FrameScore]:
+    """踢掉「字幕分」超线的帧。
+
+    ⚠️ **兜底改成「最不坏」** (2026-12-05): 以前是「全被踢光就退回全部」
+    —— 那会**输出带字幕的海报**, 而「无字幕」是硬需求。现在退回
+    **字幕分最低的一批** (最低分 + `SUBTITLE_FALLBACK_MARGIN` 以内),
+    并给它们打上 `subtitle_suspect` 标记 → UI 上标注「可能含字幕」。
+    """
+    kept = [f for f in frames if f.subtitle <= limit]
+    if kept:
+        return kept
+    if not frames:
+        return []
+    best = min(f.subtitle for f in frames)
+    fallback = [f for f in frames if f.subtitle <= best + SUBTITLE_FALLBACK_MARGIN]
+    for f in fallback:
+        f.subtitle_suspect = True
+    return fallback
+```
+
+**断言**：
+
+| id | 断言 |
+|---|---|
+| `P1-SUB-01` | 全部超线 → 返回的帧**全是字幕分最低的那批**，且**都带 `subtitle_suspect`** |
+| `P1-SUB-02` | 全部超线 → 返回的帧**不是全部**（不再是「退回全部」） |
+| `P1-SUB-03` | 有干净帧 → 行为不变（只踢超线的，不标记 suspect） |
+| `P1-SUB-04` | `SUBTITLE_PENALTY` 改成 0.35（断言里写死） |
+
+### 1.6 闭眼：主体脸 + 同人归一化
+
+**新字段**：`FrameScore.eye_openness: float | None` —— 主体**两只眼睛里更闭的那只**
+的睁度（`min(ro, lo)`；判不出 = `None`）。
+
+**为什么存 min**：现有规则是「两只都闭才算」，等价于 `min < 阈值`。
+
+**新常量**：
+
+```python
+EYE_CLOSED_THRESHOLD = 0.04   # 绝对下限 (待 Phase 0 重标)
+EYE_RELATIVE_RATIO = 0.35     # 相对下限: 低于「该人 p90 的 35%」也算闭
+```
+
+**新函数**：
+
+```python
+def subject_eyes_closed(cv2, bgr, face: Face) -> bool:
+    """主体这张脸是不是闭着眼 (两只都闭)。
+
+    ⚠️ **从「画面里所有人脸都闭」改成「主体这张脸闭」** (2026-12-05):
+    旧的 `frame_eyes_closed` 是 `all(...)` → 「主角闭眼 + 路人睁眼」
+    会被放行。主体已经是 `max(faces, key=area)`, 直接用它即可。
+    """
+
+def apply_eye_normalization(frames: list[FrameScore],
+                            tracks: list[Track]) -> None:
+    """按「此人自己的睁度 90 分位」归一化, 就地写 `frames[i].eyes_closed`。
+
+    判定: `openness < max(EYE_CLOSED_THRESHOLD, EYE_RELATIVE_RATIO × p90)`
+    —— 天生小眼睛/半闭眼的人不会天天被拒。
+
+    ⚠️ 样本 < 10 个的轨迹 → 只用绝对阈值 (p90 不可靠)。
+    """
+```
+
+**删除**：`frame_eyes_closed`（被 `subject_eyes_closed` 取代）。
+`face_eyes_closed` 保留（单脸判据，内部实现不变）。
+
+**断言**：
+
+| id | 断言 |
+|---|---|
+| `P1-EYE-01` | 主体闭眼 + 路人睁眼 → **判闭眼**（旧实现：不算） |
+| `P1-EYE-02` | 主体睁眼 + 路人闭眼 → 不算闭眼 |
+| `P1-EYE-03` | 判不出（无关键点）→ 不算闭眼（保守） |
+| `P1-EYE-04` | 同人归一化：一个天生睁度只有 0.02 的人，若其 p90 = 0.03 → **不算闭眼**（相对下限 0.0105 < 0.02） |
+| `P1-EYE-05` | 样本 < 10 的轨迹 → 只用绝对阈值 |
+
+### 1.7 命名与输出
+
+```python
+def poster_filename(base_name: str, index: int) -> str:
+    """海报文件名: `{视频名}_p{N}.jpg`
+
+    ⚠️ `_best` → `_p` (2026-12-05): 它是「第 N 张」, 不是「最佳」。
+    """
+    from video_core import safe_base_name
+    return f'{safe_base_name(base_name)}_p{index}.jpg'
+```
+
+**worker 改用「文件名主干」当基础名**（不再用元数据 title）：
+
+```python
+# 旧: base = os.path.splitext(info.title)[0]
+base = os.path.splitext(os.path.basename(info.full_path))[0] or 'video'
+```
+
+**为什么**：剧集的元数据 title 常常整季一样 → 同批里两个视频撞名 →
+第二张变成 `剧名_best1_1.jpg`（**集数和海报序号混在一起**）。文件名主干自带集号。
+
+**`video_core.safe_base_name` 补 Windows 保留名**：
+
+```python
+_WINDOWS_RESERVED = ({'CON', 'PRN', 'AUX', 'NUL'}
+                     | {f'COM{i}' for i in range(1, 10)}
+                     | {f'LPT{i}' for i in range(1, 10)})
+# 洗完的名字大写后落在保留名里 → 前面加一个下划线 ('_CON')
+```
+
+**断言**：
+
+| id | 断言 |
+|---|---|
+| `P1-NAME-01` | `poster_filename('剧名', 2)` == `'剧名_p2.jpg'` |
+| `P1-NAME-02` | 剧集两集同名元数据 → 两批输出**不撞名**（用文件名主干） |
+| `P1-NAME-03` | `safe_base_name('CON')` → `'_CON'`（Windows 保留名） |
+| `P1-NAME-04` | `safe_base_name('AC/DC')` → `'AC_DC'`（原有行为不变） |
+
+### 1.8 UI（Phase 1 只改两处）
+
+| 改动 | 位置 |
+|---|---|
+| 「采样:」滑块改名为「**粗筛采样**:」，tooltip 补一句「精筛阶段固定 8 帧/秒」 | `PosterPanel._build` |
+| 预览槽位加「**可能含字幕**」角标（`FrameScore.subtitle_suspect`） | `PosterPanel._paint_row` |
+
+### 1.9 数据结构变更（`FrameScore`）
+
+```python
+@dataclass
+class FrameScore:
+    ...  # 现有字段不动
+    shot_id: int = 0              # 新增: 镜头编号 (build_shots 写)
+    eye_openness: float | None = None   # 新增: 主体更闭那只眼的睁度
+    subtitle_suspect: bool = False      # 新增: 兜底选出来的 (可能含字幕)
+```
+
+---
+
+## 2. Phase 2 · 两阶段采样
+
+### 2.1 精筛窗口
+
+```python
+#: 精筛阶段: 候选邻域的半宽 (秒)
+FINE_SPAN_SECONDS = 1.0
+#: 精筛阶段的采样率 (帧/秒)
+FINE_FPS = 8.0
+#: 精筛的候选个数
+FINE_CANDIDATES = 20
+
+def iter_window_frames(video_path: str, center_seconds: float,
+                        span: float = FINE_SPAN_SECONDS,
+                        fps: float = FINE_FPS):
+    """抽 `center ± span` 的窗口, **原始分辨率**, 逐帧 yield (ts, frame)。
+
+    ⚠️ **必须原分辨率** —— 实测: 睁度判据在 960 宽缩略图上与原图
+    **不一致 2/9** (有一帧原图 0.0198「闭」在 960 上读成 0.1587「睁」)。
+    """
+```
+
+**成本**（实测，1080p）：一个 2 秒 @10fps 窗口 **0.15 秒**；20 个候选共
+**2.24 秒**。4K 估计 4~5 倍。
+
+### 2.2 精筛判据
+
+对窗口里的每一帧：
+
+1. 人脸检测（**输入 640**，比粗筛的 320 准）—— **级联**：粗筛已有脸且够大的
+   帧**复用粗筛结果**，只有无脸 / 脸很小的帧才升级
+2. 字幕分（**原分辨率**）
+3. 睁度（**原分辨率**）
+4. 邻域稳定性：与前后邻帧都相似 → 不稳定（叠影/运镜）的帧扣分
+5. 按 §1.2 的公式打分 → 取窗口内**最优的一帧**作为该候选的最终帧
+
+### 2.3 出图：帧**精确对齐**（顺带解决老问题）
+
+**精筛阶段手里已经有那一帧的原分辨率像素** → **直接写盘**，不再 `extract_frame_at`
+按时间戳 re-seek。
+
+- ✅ **被评分的帧和存下来的海报是同一帧**（构造上保证，不是靠 `round=up` 凑）
+- ✅ 每张海报**少一次 ffmpeg 调用**（Windows 上少一个黑框）
+- ⚠️ 编码从 ffmpeg 的 `-c:v mjpeg -q:v 2` 改成 `cv2.imencode('.jpg', …,
+  [cv2.IMWRITE_JPEG_QUALITY, 95])` —— 画质等价，**扩展名与编码器仍然要一致**
+
+**保留** `extract_frame_at()`（没有精筛结果时的兜底路径 + 断言脚本依赖）。
+
+### 2.4 UI
+
+- 状态行加一个阶段：**精筛**（现在是 分析 / 选片 / 出图）
+- 「可能含字幕」角标在 Phase 1 已有，Phase 2 补上「精筛后仍带字幕」的情况
+
+**断言**：
+
+| id | 断言 |
+|---|---|
+| `P2-WIN-01` | 精筛窗口的帧是**原始分辨率**（与源视频同宽） |
+| `P2-WIN-02` | 精筛选出的帧**就是写盘的那一帧**（逐像素相等） |
+| `P2-WIN-03` | 粗筛无脸的帧 → 精筛升级到 640 检测 |
+| `P2-WIN-04` | 精筛后挑出的帧，睁度 ≥ 同窗口内的其他帧（邻域取最大） |
+| `P2-WIN-05` | 取消（`cancel_event`）在精筛阶段同样生效 |
+
+---
+
+## 3. Phase 3 · 黑边 + 工程细节
+
+### 3.1 黑边
+
+```python
+def detect_black_bars(video_path: str) -> tuple[int, int, int, int] | None:
+    """跑一次 cropdetect, 返回有效画面区域 (x, y, w, h)。
+
+    成本: 实测 0.27 秒 / 300 帧 (1080p)。
+    """
+```
+
+- **构图中心、占比、边缘密度**都按有效画面算
+- 出图时**可选**裁掉黑边（界面开关，**默认关**，见 D3）
+
+### 3.2 工程细节
+
+| 项 | 规格 |
+|---|---|
+| **采样管道** | `-vf fps=N:round=up,scale=960:-2 -f rawvideo -pix_fmt bgr24` → **定长读取**，省掉 JPEG 编解码（8.3 ms/帧）且分析的是**无损**像素。管道流量 ~60 KB/帧 → ~1.5 MB/帧（1 fps 时 1.5 MB/s） |
+| **帧对齐** | 从 ffprobe 读容器的 `start_time`，加到每个时间戳上 → 修掉「非 0 起始」的对不齐 |
+| **JPEG 切帧措辞** | 文档要写准：JPEG 的**熵编码段**才做字节填充，APPn 段不做 → 「FFD9 只可能出现在帧尾」是**过头**的表述 |
+| **隔行源** | ffprobe 的 `field_order` 非 progressive → 加 `yadif` |
+| **非方形像素** | `setsar=1` + 按显示宽高比缩放 |
+| **HDR (PQ/HLG)** | 检测到就 `zscale=…:tonemap=hable`（**先确认打包的 ffmpeg 带 zscale**） |
+| **GPU 基准** | **作废上次结论** —— 上次把 `hwdownload` 排在 `fps` 之前 → 每帧都回传。正确做法是 `fps` 在 `hwdownload` 之前（只回传 1/N）。**必须在 Windows + d3d11va 上重测** |
+
+---
+
+## 4. Phase 4 · 备选（只定接口，不在本期实施）
+
+| 能力 | 方案 | 代价 | 备注 |
+|---|---|---|---|
+| 主角聚类 | `cv2.FaceRecognizerSF` + 聚类 | SFace 模型 **37 MB** | 解决「换人被并成一条」「群戏永远选脸大的」 |
+| 人体框 | YOLO person ONNX（`cv2.dnn` 跑，零新 pip 依赖） | 模型 6~13 MB + 后处理 | 有了它「人物面积占比 50%」才有意义 |
+| OCR 字幕检测 | RapidOCR / PaddleOCR DBNet | +30 MB + onnxruntime | 连续分的排序能力（AUC 0.944）已覆盖大部分收益 |
+
+---
+
+## 5. 断言清单（汇总）
+
+| 阶段 | 脚本 | 断言数 | 覆盖 |
+|---|---|---|---|
+| Phase 1 | `docs/superpowers/specs/2026-12-05-poster-shot-score-assertions.py` | ~24 | §1.1 景别 |
+| Phase 1 | `.../2026-12-05-poster-score-clamp-assertions.py` | ~18 | §1.2 评分 |
+| Phase 1 | `.../2026-12-05-poster-shots-dedup-assertions.py` | ~20 | §1.3 + §1.4 |
+| Phase 1 | `.../2026-12-05-poster-subtitle-fallback-assertions.py` | ~10 | §1.5 |
+| Phase 1 | `.../2026-12-05-poster-eye-subject-assertions.py` | ~16 | §1.6 |
+| Phase 1 | `.../2026-12-05-poster-naming-assertions.py` | ~10 | §1.7 |
+| Phase 2 | `.../2026-12-05-poster-fine-stage-assertions.py` | ~20 | §2 |
+| Phase 3 | `.../2026-12-05-poster-blackbar-assertions.py` | ~14 | §3.1 |
+| Phase 0 | `.../2026-12-05-poster-eval-assertions.py` | 评测脚本（不是断言） | 见实施计划 |
+
+**每个阶段的脚本必须独立可跑**（`QT_QPA_PLATFORM=offscreen python3 <脚本>` → 退出码 0）。
+
+---
+
+## 6. 常量总表（改完后的最终值）
+
+| 常量 | 值 | 阶段 | 说明 |
+|---|---|---|---|
+| `SUBJECT_MIN_FACE_H_RATIO` | 0.08 | P1 | 旧 `SUBJECT_MIN_AREA_RATIO` 删除 |
+| `SUBJECT_MAX_FACE_H_RATIO` | 0.28 | P1 | 旧 `SUBJECT_MAX_AREA_RATIO` 删除 |
+| `SUBJECT_SHOT_RAMP` | 1.5 | P1 | |
+| `SUBJECT_SHOT_MIN_FLOOR` | 0.80 | P1 | |
+| `SUBJECT_SHOT_MAX_FLOOR` | 0.45 | P1 | |
+| `SUBJECT_SHOT_HARD_FLOOR` | 0.30 | P1 | |
+| `SHOT_CUT_THRESHOLD` | 0.55 | P1 | 旧 `is_scene_cut` 的 0.7 删除 |
+| `DEDUP_MIN_INTERVAL` | 3.0 | P1 | |
+| `SUBTITLE_PENALTY` | 0.35 | P1 | 原 0.30 |
+| `SUBTITLE_FALLBACK_MARGIN` | 0.15 | P1 | |
+| `DURATION_BONUS` | 0.12 | P1 | 旧「乘 1.0~1.5」删除 |
+| `TRANSITION_PENALTY` | 0.10 | P1 | 旧「硬过滤」删除 |
+| `EYE_RELATIVE_RATIO` | 0.35 | P1 | |
+| `EYE_CLOSED_THRESHOLD` | 0.04 | P1 | 〔暂定〕Phase 0 重标 |
+| `FINE_SPAN_SECONDS` | 1.0 | P2 | |
+| `FINE_FPS` | 8.0 | P2 | |
+| `FINE_CANDIDATES` | 20 | P2 | |
+
+---
+
+## 7. 回归红线（改了会出事的地方）
+
+| 红线 | 说明 |
+|---|---|
+| `import video_poster` 不装 OpenCV 也能成功 | 惰性 import 不能破 |
+| 子进程一律带 `**no_window_kwargs()` | Windows 黑框 |
+| `-vf fps=N:round=up` 不能改回默认 | 帧对齐 |
+| 输出扩展名 ↔ 编码器必须一致 | `.jpg` ↔ mjpeg |
+| 「停止」在分析途中生效 | `cancel_event` 每 32 帧查 |
+| 采样只抽视频中间 70% | `SAMPLE_WINDOW` |
+| 峰值内存不随视频长度增长 | 流式读管道 |
