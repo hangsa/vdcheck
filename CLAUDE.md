@@ -413,6 +413,22 @@ video, **original resolution**.
 - **Directory creation**: `MainWindow.ensure_poster_dir()` is the **fourth**
   legitimate `makedirs` site (with `ensure_snapshot_dir` / `_move_files` /
   `_on_download`) — scanning and browsing must **never** create a directory.
+- **Windows 上别弹 ffmpeg 命令行窗口** (2026-12-05, user report) — 人物海报
+  一个视频要起**两次** ffmpeg (采样 `iter_sampled_frames` 的 `Popen` +
+  每张海报 `extract_frame_at` 的 `run`) → 10 个视频 × 4 = **40 个黑框**,
+  界面根本没法看。
+  - 修法: `video_core.no_window_kwargs()` —— Windows 上给子进程
+    `STARTUPINFO` + `SW_HIDE` + `CREATE_NO_WINDOW`; **非 Windows 返回
+    `{}`** (macOS 上 `subprocess.STARTUPINFO` **根本不存在**, 无条件构造
+    会 AttributeError → 逃出 except → worker 线程静默死亡, 2026-10-27
+    踩过这个坑)。
+  - ⚠️ **写法要统一**: 每个 `subprocess.run` / `Popen` 都直接写
+    `**no_window_kwargs()`, 不要写成 `kwargs.update(...)` 再 `**kwargs`
+    —— 断言脚本用 AST 静态检查这条规矩 (新写一个 ffmpeg 调用忘了藏
+    窗口 → 那条断言会红)。`video_poster.py` 里是**惰性 import**
+    (`from video_core import no_window_kwargs`), 免得循环导入。
+  - 定点截图那边 (`video_core.run_ffprobe` / `_run_extract`) **本来就有**
+    这个保护 —— 人物海报是漏网的。
 - **Naming**: the worker is `_best_frames_worker`, **not** `_poster_worker` —
   that name already belongs to the 「下载海报」download worker, and a collision
   silently calls the wrong function. The message prefixes are `best_*` for the

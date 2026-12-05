@@ -292,26 +292,33 @@ def parse_threshold(text: str) -> float | None:
     return value
 
 
+def no_window_kwargs() -> dict:
+    """Windows 上**藏起子进程的控制台窗口**的参数 (给 `subprocess.run` /
+    `Popen` 当 `**kwargs` 用)。
+
+    没有它, **每跑一次 ffmpeg/ffprobe 都会闪一个黑框** (2026-12-05 用户
+    报告: 「人物海报」点「开始精选」后弹出**一堆** ffmpeg.exe 命令行窗口
+    —— 采样每个视频一次 + 每张海报一次)。
+
+    ⚠️ **只在 Windows 上有意义**: macOS/Linux 上 `subprocess.STARTUPINFO`
+    **根本不存在** → 无条件构造会 AttributeError → 逃出 except 列表 →
+    worker 线程静默死亡 → UI 永久卡在「检测中」(2026-10-27 踩过这个坑)。
+    """
+    if sys.platform != 'win32':
+        return {}
+    startupinfo = subprocess.STARTUPINFO()
+    startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startupinfo.wShowWindow = 0  # SW_HIDE
+    return {
+        'startupinfo': startupinfo,
+        'creationflags': subprocess.CREATE_NO_WINDOW,
+    }
+
+
 def run_ffprobe(file_path: str) -> dict | None:
     """调用 ffprobe 获取视频文件信息"""
     try:
         ffprobe_path = get_ffprobe_path()
-        kwargs = {
-            'stdin': subprocess.DEVNULL,
-            'stdout': subprocess.PIPE,
-            'stderr': subprocess.PIPE,
-            'timeout': 30,
-        }
-        # 隐藏控制台只在 Windows 上有意义; 原来无条件构造 STARTUPINFO,
-        # macOS/Linux 上 AttributeError 逃出下面的 except 列表 → worker
-        # 线程静默死亡 → UI 永久卡在「检测中」。与 extract_frame 保持一致。
-        if sys.platform == 'win32':
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = 0  # SW_HIDE
-            kwargs['startupinfo'] = startupinfo
-            kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
-
         result = subprocess.run(
             [
                 ffprobe_path, '-v', 'quiet',
@@ -319,7 +326,12 @@ def run_ffprobe(file_path: str) -> dict | None:
                 '-show_format', '-show_streams',
                 file_path,
             ],
-            **kwargs,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=30,
+            # 隐藏控制台 (Windows) —— 见 `no_window_kwargs`
+            **no_window_kwargs(),
         )
         if result.returncode != 0:
             return None
@@ -581,6 +593,7 @@ def _probe_ffmpeg_support(flag: str) -> str:
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             timeout=15,
+            **no_window_kwargs(),
         )
     except (subprocess.TimeoutExpired, OSError):
         return ''
@@ -786,18 +799,6 @@ def _run_extract(
     global LAST_EXTRACT_ERROR
     try:
         ffmpeg = get_ffmpeg_path()
-        kwargs = {
-            'stdin': subprocess.DEVNULL,
-            'stdout': subprocess.DEVNULL,
-            'stderr': subprocess.PIPE,
-            'timeout': 30,
-        }
-        if sys.platform == 'win32':
-            startupinfo = subprocess.STARTUPINFO()
-            startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            startupinfo.wShowWindow = 0
-            kwargs['startupinfo'] = startupinfo
-            kwargs['creationflags'] = subprocess.CREATE_NO_WINDOW
 
         cmd = [ffmpeg, '-y']
         if backend is not None:
@@ -832,7 +833,15 @@ def _run_extract(
             '-c:v', 'png',
             output_path,
         ]
-        result = subprocess.run(cmd, **kwargs)
+        result = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            timeout=30,
+            # 隐藏控制台 (Windows) —— 见 `no_window_kwargs`
+            **no_window_kwargs(),
+        )
         ok = result.returncode == 0 and os.path.exists(output_path)
         if not ok:
             # 记下失败原因 (只留最后一条) —— 见上面的说明

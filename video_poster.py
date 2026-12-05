@@ -762,8 +762,13 @@ def iter_sampled_frames(video_path: str, sample_fps: float = 2.0,
         '-vf', f'fps={sample_fps}:round=up',
         '-f', 'image2pipe', '-vcodec', 'mjpeg', '-',
     ]
+    # ⚠️ **Windows 上要藏起控制台窗口** (2026-12-05): 不藏的话, 每分析
+    # 一个视频就闪一个 ffmpeg.exe 黑框 —— 用户报告「开始精选」后弹出
+    # **一堆**命令行窗口 (采样每个视频一次 + 每张海报一次)。
+    from video_core import no_window_kwargs  # noqa: PLC0415 (惰性: 免得循环导入)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL)
+                            stderr=subprocess.DEVNULL,
+                            **no_window_kwargs())
     # `read1` = 有多少读多少 (不等到凑满 buf); 老版本没有 read1 就退回 read
     reader = proc.stdout
     read_chunk = getattr(reader, 'read1', reader.read)
@@ -934,8 +939,11 @@ def extract_frame_at(video_path: str, seconds: float, output_path: str) -> bool:
         '-frames:v', '1',
         output_path,
     ]
+    # ⚠️ **Windows 上要藏起控制台窗口** (2026-12-05) —— 每张海报一个黑框
+    from video_core import no_window_kwargs  # noqa: PLC0415 (惰性: 免得循环导入)
     try:
-        result = subprocess.run(cmd, capture_output=True, timeout=120)
+        result = subprocess.run(cmd, capture_output=True, timeout=120,
+                                **no_window_kwargs())
     except (subprocess.TimeoutExpired, OSError):
         return False
     return result.returncode == 0 and os.path.exists(output_path)
