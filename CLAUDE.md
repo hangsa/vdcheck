@@ -290,6 +290,18 @@ video, **original resolution**.
     `video_poster.duration_weights()` is the shared helper.
   - Scoring weights: 主体性 0.30 / 清晰度 0.20 / 构图 0.15 / 亮度 0.15 /
     对比度 0.10 / 干净度 0.10, then × the duration bonus (up to +50 %).
+  - **主体性 = 面积项 × 0.7 + 脸数项 × 0.3** (`subject_score`) — the area
+    part is **1.0 only between `SUBJECT_MIN_AREA_RATIO` (3 %) and
+    `SUBJECT_MAX_AREA_RATIO`**, and falls off on both sides.
+    - ⚠️ **The upper bound is 50 % (2026-12-05, user request)** — it was
+      **75 %**. A subject filling more than half the frame (a 怼脸
+      close-up) now gets discounted: `0.50 / ratio × 0.5`. At 75 % the
+      subject score drops from 1.000 to 0.533.
+    - ⚠️ The fall-off is **discontinuous at the boundary**: 50.0 % → 1.000,
+      50.1 % → 0.643. That cliff existed before (at 75 %) — the formula is
+      "full marks, then discount", not a smooth curve.
+    - The face-count part: **1~2 faces → 1.0**, from 3 faces on it drops
+      by 0.25 per extra face → **group scenes are effectively excluded**.
   - 「画面干净」 = 背景不杂乱 (Canny edge density **outside** the subject box)
     + 没有转场模糊 (scene-cut detection **and** low Laplacian variance).
   - 「人物在画面中央」 = distance from the subject-box centre to the golden

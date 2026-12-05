@@ -124,6 +124,43 @@ check('1 张脸 vs 3 张脸 → 1 张更高',
       vp.subject_score(big, 1920, 1080, 1) > vp.subject_score(big, 1920, 1080, 3))
 check('没人 → 0 分', vp.subject_score(None, 1920, 1080, 0) == 0.0)
 
+# ---------------------------------------------------------------------------
+# 主体面积占比的**上限**: 2026-12-05 用户要求从 75% 降到 50%
+# (主体占满半个画面 = 怼脸特写 → 开始扣分)
+# ---------------------------------------------------------------------------
+check('主体面积占比上限 = 50% (2026-12-05 改)',
+      vp.SUBJECT_MAX_AREA_RATIO == 0.50,
+      f'got={vp.SUBJECT_MAX_AREA_RATIO}')
+
+
+def face_with_ratio(ratio, w=1920, h=1080):
+    """造一个面积占比**正好**是 ratio 的正方形脸。"""
+    side = int((ratio * w * h) ** 0.5)
+    return F(x=100, y=100, w=side, h=side, score=0.9)
+
+
+_half = face_with_ratio(0.50)
+_60 = face_with_ratio(0.60)
+_75 = face_with_ratio(0.75)
+_full = face_with_ratio(1.00)
+check('占比 50% → 满分 (边界上不扣分)',
+      vp.subject_score(_half, 1920, 1080, 1) > 0.99,
+      f"got={vp.subject_score(_half, 1920, 1080, 1):.3f}")
+check('占比 60% → 打折 (75% 时代这里是满分)',
+      vp.subject_score(_60, 1920, 1080, 1) < 0.9,
+      f"got={vp.subject_score(_60, 1920, 1080, 1):.3f}")
+check('占比 75% → 打折 (75% 时代这里是满分)',
+      vp.subject_score(_75, 1920, 1080, 1) < 0.9,
+      f"got={vp.subject_score(_75, 1920, 1080, 1):.3f}")
+check('占比越大分越低 (单调)',
+      vp.subject_score(_half, 1920, 1080, 1)
+      > vp.subject_score(_60, 1920, 1080, 1)
+      > vp.subject_score(_75, 1920, 1080, 1)
+      > vp.subject_score(_full, 1920, 1080, 1))
+check('占比 3% 以下仍然打折 (下限没动)',
+      vp.subject_score(face_with_ratio(0.02), 1920, 1080, 1)
+      < vp.subject_score(_half, 1920, 1080, 1))
+
 
 # ---------------------------------------------------------------------------
 section('整帧评分')
