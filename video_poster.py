@@ -66,6 +66,27 @@ COMPOSITION_CENTER = (0.5, 0.45)
 #: 竖屏视频的中心点略高 (人脸通常在偏上)
 COMPOSITION_CENTER_PORTRAIT = (0.5, 0.42)
 
+#: 不知道分辨率时的兜底 —— 按 1080p 算 (= 2026-12-05 之前的行为)
+REFERENCE_FRAME_W = 1920
+
+#: 去重时主体中心的最大位移 (单位: `METRIC_WIDTH` 宽的画布上的像素)
+#:
+#: ⚠️ 2026-12-05 之前是**原始像素**的 40px —— 同一个数字在不同分辨率下
+#: 含义完全不同:
+#:
+#: | 分辨率 | 40px 相当于画面宽的 |
+#: |---|---|
+#: | 720p | 3.1% |
+#: | 1080p | 2.1% |
+#: | 4K | **1.0%** |
+#:
+#: → 4K 里「人动了 40px」根本不算动 (于是同一镜头被当成不同画面),
+#: 720p 里却算动了很多 → 「最多 N 张」在 4K 下容易凑满, 720p 下不容易。
+#:
+#: 现在统一到 `METRIC_WIDTH` 宽的画布 → **20px = 画面宽的 2.08%**,
+#: 也就是 **1080p 的行为跟以前一模一样**, 另外两档向它看齐。
+DEDUP_METRIC_PX = 20
+
 #: 质量指标在**多宽**的缩略图上算 (2026-12-05)
 #:
 #: 原来在**原分辨率**上算 Laplacian / Canny —— 4K 一帧要扫 830 万像素,
@@ -194,6 +215,10 @@ class FrameScore:
     scene_corr: float = 1.0   # 与上一帧的直方图相关性 (越小越像转场)
     subject: Face | None = None
     score: float = 0.0
+    #: 这一帧所在画面的**宽度** (像素) —— 去重时要按它换算到统一的
+    #: 坐标系 (见 `frames_similar`)。填 0 或不填 → 按 `REFERENCE_FRAME_W`
+    #: (1080p) 处理, 也就是 2026-12-05 之前的行为。
+    frame_w: int = REFERENCE_FRAME_W
 
     @property
     def n_faces(self) -> int:
@@ -449,19 +474,41 @@ def _nearest_track_id(fs: FrameScore, tracks: list[Track]) -> int | None:
     return best_id
 
 
-def frames_similar(a: FrameScore, b: FrameScore, threshold: float = 0.9) -> bool:
+def metric_center(face: Face, frame_w: int) -> tuple[float, float]:
+    """主体中心在 `METRIC_WIDTH` 宽的画布上的坐标。
+
+    ⚠️ **一律换算** (宽的视频缩小、窄的视频放大坐标) —— 只在不缩不放的
+    情况下才等于「画面宽的 2.08%」这个比例。窄于 960 的视频 (854x480
+    之类) 原样保留的话, 阈值会变成画面宽的 2.34%, 又不一致了。
+
+    这里只是**换算坐标**, 不缩图 —— 所以「放大」不花任何时间。
+    宽度未知 → 按 `REFERENCE_FRAME_W` (1080p) 算。
+    """
+    if frame_w <= 0:
+        frame_w = REFERENCE_FRAME_W
+    sx = METRIC_WIDTH / float(frame_w)
+    return face.cx * sx, face.cy * sx
+
+
+def frames_similar(a: FrameScore, b: FrameScore) -> bool:
     """两帧是不是「几乎一样」 (用来去重)。
 
     用主体框的位置 + 面积 + 时间戳来判 —— 比像素哈希便宜得多,
     而且对「同一个镜头里相邻采样帧」足够准。
+
+    ⚠️ **位移阈值是在统一坐标系里算的** (2026-12-05): 两个主体的中心
+    先换算到 `METRIC_WIDTH` 宽的画布, 再比 `DEDUP_METRIC_PX`。
+    以前是直接比**原始像素**的 40px → 同一个阈值在 720p / 1080p / 4K 下
+    含义完全不同 (见 `DEDUP_METRIC_PX` 的注释) → 「最多 N 张」在 4K 下
+    容易凑满、720p 下不容易。
     """
     if a.subject is None or b.subject is None:
         return False
     if abs(a.timestamp - b.timestamp) < 0.5:
         return True
-    dx = abs(a.subject.cx - b.subject.cx)
-    dy = abs(a.subject.cy - b.subject.cy)
-    if dx > 40 or dy > 40:
+    ax, ay = metric_center(a.subject, a.frame_w)
+    bx, by = metric_center(b.subject, b.frame_w)
+    if abs(ax - bx) > DEDUP_METRIC_PX or abs(ay - by) > DEDUP_METRIC_PX:
         return False
     ra = max(1, a.subject.area)
     rb = max(1, b.subject.area)
@@ -475,9 +522,9 @@ def select_best(scored: list[FrameScore], limit: int = 3,
                 max_seconds: float = 0.0) -> list[FrameScore]:
     """从候选里挑出最好的 N 帧。
 
-    - `track_of`: 采样序号 → 轨迹 id
-    - `track_seconds`: 轨迹 id → 总时长 (用来给「出现久」加权)
-    - `max_seconds`: 视频总长 (用来把时长归一化成 0~1 的加成)
+    ⚠️ `track_of` / `track_seconds` / `max_seconds` 这三个参数**没有用到**
+    (时长加权早在 `analyze_video` 里就做完了, 分数已经是加权后的) ——
+    留着是为了不打破调用方, 别照着它们的说明理解这个函数。
     """
     if limit <= 0 or not scored:
         return []
@@ -824,7 +871,7 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
 
             faces = detect_faces(frame)
             fs = FrameScore(index=index, timestamp=ts, faces=faces,
-                            scene_corr=corr)
+                            scene_corr=corr, frame_w=frame_w)
             if faces:
                 sharp, bright, contrast, clutter = frame_metrics(cv2, frame,
                                                                 faces)
