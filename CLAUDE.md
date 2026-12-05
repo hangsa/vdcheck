@@ -254,6 +254,42 @@ video, **original resolution**.
     < 25 % of the width **and** area ratio 0.5~2.0 → same person. Without the
     5 s rule, a character who leaves for 10 s counts as two people and the
     「longest on screen」 statistic is worthless.
+- **Quality metrics run on a 960-wide thumbnail** (2026-12-05) —
+  `video_poster.METRIC_WIDTH = 960`. They used to run at the **native
+  resolution** (Laplacian + Canny over 8.3 Mpx on 4K = **18.6 ms/frame**, 57 %
+  of the whole pipeline).
+  - The four metrics are per-pixel statistics → identical ranking on a
+    thumbnail, **16× cheaper**.
+  - It also fixes a latent bias: Laplacian variance **varies with the
+    resolution** (same content, natively rendered: 720p 420 / 1080p 342 /
+    4K 294) → the old `/300` full-marks line was systematically harsh on 4K.
+    At 960 wide all three land at **~290** → the **thresholds did not need
+    to change**.
+  - ⚠️ The **subject box must be scaled** into the thumbnail's coordinate
+    system (`sx = METRIC_WIDTH / width`) — otherwise 「背景边缘密度」 measures
+    the whole frame instead of the background.
+- **Only the middle 70 % of the video is sampled** (2026-12-05) —
+  `video_poster.SAMPLE_WINDOW = 0.70`. The first 15 % (opening) and the last
+  15 % (ending) have no usable frames, and decoding + JPEG-encoding +
+  analysing them is wasted work.
+  - Implemented with ffmpeg's **input** `-ss` / `-t` → the skipped 30 % is
+    never even decoded.
+  - The window needs the duration → the worker passes
+    `info.duration_seconds` (from ffprobe); without it the whole video is
+    sampled (old behaviour).
+  - ⚠️ The yielded timestamps are **absolute** (`start + k / sample_fps`) —
+    `extract_frame_at` seeks the *original* video with them.
+- **`fps` filter must use `round=up`** (2026-12-05) — a **pre-existing** bug
+  this round uncovered. The fps filter's default `round=near` picks frames
+  **~0.42 s later** than the whole-second grid (10–12 frames at 24 fps),
+  while `extract_frame_at` seeks to the frame **at-or-before** the timestamp
+  → **the analysed frame and the saved poster were not the same frame**
+  (the poster was 0.4 s early — a different shot after a fast cut).
+  `round=up` makes them identical (verified for 24/25/30 fps source at
+  0.5/1/2/2.5 fps sampling).
+- **Sampling rate defaults to 1 fps** (2026-12-05; it was 2). A 10-minute 4K
+  video: **~24 s → ~7 s** end-to-end (measured: analysis 0.78 s → 0.22 s on
+  a 4K/20 s clip, ×30 for 10 min).
 - **Face detection = YuNet** (`face_detection_yunet_2023mar.onnx`, **227 KB**, MIT).
   - **Side faces must be detected** → Haar cascades only find frontal faces.
   - **227 KB** → bundled into the exe, **no download at runtime**.
@@ -272,8 +308,11 @@ video, **original resolution**.
     Haar XMLs (`cv2/data/` is empty).
   - OpenCV is **optional**: without it the GUI still starts and 「人物海报」
     shows a 「需要 OpenCV」 box with the install command.
-- **No GPU needed**: full pipeline measured at 124 fps (≈ 1 min per hour-long
-  video, single-threaded).
+- **No GPU needed**: the pipeline is pure CPU. Measured end-to-end on 4K
+  (Apple M4 Max): **10 min of 4K → ~7 s** (was ~24 s before the 960-wide
+  metrics / 1 fps / middle-70 % changes; the per-frame figure quoted in older
+  notes — 124 fps, ≈ 1 min per hour-long video — was measured with the
+  **native-resolution** metrics and no sampling window).
 - **Directory creation**: `MainWindow.ensure_poster_dir()` is the **fourth**
   legitimate `makedirs` site (with `ensure_snapshot_dir` / `_move_files` /
   `_on_download`) — scanning and browsing must **never** create a directory.
