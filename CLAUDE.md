@@ -259,6 +259,9 @@ groups can be **dragged into a different order**.
 frames that **contain the main character, look clean, and are pleasant** — 1~3 per
 video, **original resolution**.
 
+> 📖 **功能逻辑的技术说明**（流水线全图、每个判据的数字、实测数据、代码地图）
+> 在 [`docs/人物海报.md`](docs/人物海报.md)。下面记的是**取舍与坑**。
+
 - **Entry is INSIDE the snapshot dialog**, not the main window. The user's flow is
   「检测 → 进弹窗 → 出图」→ the file list is the **same** `video_results`, so
   switching modes needs no re-selection, and the two modes can be toggled back
