@@ -435,7 +435,7 @@ else:
     check('有人脸的视频出图了', len(_results) == 1,
           f'got={[m[0] for m in _msgs]}')
     _files = sorted(os.listdir(_out)) if os.path.isdir(_out) else []
-    check('文件名是 {标题}_bestN.png',
+    check('文件名是 {标题}_bestN.jpg',
           _files and all(f.startswith('我的视频_best') for f in _files),
           f'got={_files}')
     check('出了 1~3 张', 1 <= len(_files) <= 3, f'got={len(_files)}')

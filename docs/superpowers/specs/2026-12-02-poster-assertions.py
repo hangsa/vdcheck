@@ -238,9 +238,9 @@ check('采样 0 → 兜底 1.0', vp.sample_interval_seconds(25, 0) == 1.0)
 # ---------------------------------------------------------------------------
 section('文件名')
 # ---------------------------------------------------------------------------
-check('海报文件名格式', vp.poster_filename('我的视频', 1) == '我的视频_best1.png',
+check('海报文件名格式', vp.poster_filename('我的视频', 1) == '我的视频_best1.jpg',
       f"got={vp.poster_filename('我的视频', 1)!r}")
-check('第 2 张', vp.poster_filename('x', 2) == 'x_best2.png')
+check('第 2 张', vp.poster_filename('x', 2) == 'x_best2.jpg')
 
 
 # ---------------------------------------------------------------------------
@@ -323,7 +323,7 @@ if vp.opencv_available():
         check('选出 1~3 张', 1 <= len(picked) <= 3, f'got={len(picked)}')
 
         # 原分辨率抽帧
-        out = os.path.join(tmp, 'out.png')
+        out = os.path.join(tmp, 'out.jpg')
         ok = vp.extract_frame_at(video, 1.0, out)
         check('抽出帧', ok and os.path.exists(out))
         if ok:

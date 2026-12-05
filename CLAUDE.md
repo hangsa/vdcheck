@@ -308,6 +308,27 @@ video, **original resolution**.
   "failed"** → no 「没有找到合适的人物画面」 box, and the progress counter
   does not count it. Before this, 停止 only took effect *between* videos, so
   a 1-hour video had to be analysed to the end.
+- **Posters are JPEG, not PNG** (2026-12-05, user request) — `poster_filename`
+  returns `{name}_best{N}.jpg` and `extract_frame_at` encodes with
+  `-c:v mjpeg -q:v 2` (qscale 2~31, 2 = best). The **same pixels**, a much
+  smaller file. ⚠️ The extension and the codec must agree — ffmpeg picks
+  the muxer from the extension, so `.jpg` + `png` codec = a broken file.
+- **The poster run must start the poll timer itself** (2026-12-05, user
+  report: 「实际已经出完图，状态还停在『正在分析…0%』」) — `_poll_timer`
+  belongs to the **dialog**, and the snapshot path (`_start_snap`) plus
+  「查看已有截图」 (`_on_view_existing`) were the only ones that started
+  it. `PosterPanel.start()` now starts it too. Without it the worker's
+  messages are **never consumed**: the images are produced (the worker
+  thread runs on its own) but the status line stays at 「正在分析…」 and
+  the preview slots stay empty — and the *second* run is just as stuck
+  (the timer had already been stopped by the first snapshot run).
+  - ⚠️ The three background paths **share** that one timer → whoever
+    finishes must not stop it if another path is still running →
+    `SnapshotDialog._stop_poll_if_idle()` (checks the snapshot state, the
+    existing-snapshot load **and** the poster panel's state).
+  - ⚠️ Call it **after** the state has been updated — `_on_snap_done` used
+    to call it while `self._state` was still `'running'` → the timer
+    never stopped.
 - **The status line names the video and the stage** (2026-12-05) — the worker
   emits a **`best_stage`** message at each stage: `分析` (decode + face
   detect + score — the slow one) / `选片` (dedup + rank) / `出图` (write the

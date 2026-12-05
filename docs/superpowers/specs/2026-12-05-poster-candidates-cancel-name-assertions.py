@@ -56,22 +56,22 @@ HAVE_FFMPEG = bool(FFMPEG) and (
 # ---------------------------------------------------------------------------
 section('3. 文件名清洗 (不需要素材)')
 # ---------------------------------------------------------------------------
-check('斜杠 → 下划线', vp.poster_filename('AC/DC', 1) == 'AC_DC_best1.png',
+check('斜杠 → 下划线', vp.poster_filename('AC/DC', 1) == 'AC_DC_best1.jpg',
       f"got={vp.poster_filename('AC/DC', 1)!r}")
-check('冒号 → 下划线', vp.poster_filename('12:34', 1) == '12_34_best1.png',
+check('冒号 → 下划线', vp.poster_filename('12:34', 1) == '12_34_best1.jpg',
       f"got={vp.poster_filename('12:34', 1)!r}")
 _illegal = 'a<b>c|d"e*f?g\\h'
 _illegal_out = vp.poster_filename(_illegal, 1)
 check('Windows 那套非法字符全换掉',
-      _illegal_out == 'a_b_c_d_e_f_g_h_best1.png', f'got={_illegal_out!r}')
+      _illegal_out == 'a_b_c_d_e_f_g_h_best1.jpg', f'got={_illegal_out!r}')
 check('空标题 → 兜底 video',
-      vp.poster_filename('', 1) == 'video_best1.png',
+      vp.poster_filename('', 1) == 'video_best1.jpg',
       f"got={vp.poster_filename('', 1)!r}")
 check('全是非法字符 → 换成下划线 (不是空名, 不需要兜底)',
-      vp.poster_filename('///', 1) == '____best1.png',
+      vp.poster_filename('///', 1) == '____best1.jpg',
       f"got={vp.poster_filename('///', 1)!r}")
 check('普通名字不受影响',
-      vp.poster_filename('我的视频', 2) == '我的视频_best2.png',
+      vp.poster_filename('我的视频', 2) == '我的视频_best2.jpg',
       f"got={vp.poster_filename('我的视频', 2)!r}")
 
 from video_core import safe_base_name  # noqa: E402

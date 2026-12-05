@@ -1817,6 +1817,14 @@ class PosterPanel(QWidget):
         self._cancel.clear()
         self._state = 'running'
         self._queue = queue.Queue(maxsize=20)
+        # ⚠️ **轮询定时器得自己开** (2026-12-05 修): 它是**弹窗**的, 由
+        #    定点截图那条路 (`_start_snap`) 和「查看已有截图」那条路
+        #    (`_on_view_existing`) 负责 start/stop —— 人物海报这条路
+        #    以前**没人开** → 消息永远不被消费 → 图是出出来了 (worker
+        #    自己跑), 但状态行一直停在「正在分析…0%」、预览格一直空着。
+        #    而只要用户先跑过一次定点截图, 那个定时器已经被 stop 掉了
+        #    → 人物海报的状态**永远**不动。
+        self._dialog._poll_timer.start()
         # 参数在**开跑那一刻**就定死了 (worker 拿的是快照) → 跑的过程中
         # 不让改, 免得界面上的格数和实际产出的张数对不上。
         self.limit_spin.setEnabled(False)
@@ -2277,6 +2285,22 @@ class SnapshotDialog(QDialog):
             self.status_label.setText(f'已停止（处理了 {done}/{total}，产出 {n} 张）')
         else:
             self.status_label.setText(f'精选完成：处理 {total} 个视频，产出 {n} 张')
+        self._stop_poll_if_idle()
+
+    def _stop_poll_if_idle(self) -> None:
+        """没有后台任务了就停掉轮询定时器。
+
+        ⚠️ 三条后台路**共用**这一个定时器 (定点截图抽帧 / 查看已有截图 /
+        人物海报) → 谁收尾谁不能直接停 —— 得先看看**别的**路是不是还在跑
+        (2026-12-05: 人物海报跑着的时候切回定点截图抽帧, 抽帧一收尾就把
+        定时器停了 → 人物海报的消息从此没人消费, 状态永远不动)。
+        """
+        if self._state == 'running' or self._loading_existing:
+            return
+        panel = self._poster_panel
+        if panel is not None and panel._state == 'running':
+            return
+        self._poll_timer.stop()
 
     def _on_poster_error(self, reason: str) -> None:
         QMessageBox.warning(self, '人物海报出错', reason)
@@ -2893,8 +2917,7 @@ class SnapshotDialog(QDialog):
         self.view_existing_btn.setEnabled(True)
         self.action_btn.setEnabled(True)
         self._update_clear_btn()   # 载入的旧图现在可以清了
-        if self._state != 'running':
-            self._poll_timer.stop()
+        self._stop_poll_if_idle()
         if not found:
             # 一张合规的都没有 → 网格原样不动
             self.progress.setRange(0, 1)
@@ -2965,7 +2988,6 @@ class SnapshotDialog(QDialog):
         self.status_label.setText(f"抽帧中 {done}/{total}{suffix} [{tag}]")
 
     def _on_snap_done(self, done: int, total: int, cancelled: bool) -> None:
-        self._poll_timer.stop()
         cleared = self._cleared
         self._cleared = False
         clear_msg = self._clear_msg
@@ -3003,6 +3025,9 @@ class SnapshotDialog(QDialog):
                 self._show_gpu_error(self._gpu_error)
                 self._gpu_error = ''
         self._update_clear_btn()
+        # ⚠️ **收尾之后再决定停不停定时器** —— `self._state` 是上面才改成
+        #    'idle' / 'done' 的, 提前调会以为「还在跑」→ 定时器永远不停。
+        self._stop_poll_if_idle()
 
     # ---- 点缩略图 → 放大窗口 ----
 

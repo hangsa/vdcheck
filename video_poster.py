@@ -927,16 +927,22 @@ def build_tracks(candidates: list[FrameScore], frame_w: int,
 
 
 def extract_frame_at(video_path: str, seconds: float, output_path: str) -> bool:
-    """按**原始分辨率**抽一帧存成 PNG。
+    """按**原始分辨率**抽一帧存成 **JPEG**。
 
     和 `video_core.extract_frame` 的区别: 那个会缩到 640px 宽 (给缩略图用),
     这个**不缩放** —— 用户要的是「海报」, 要原图。
+
+    ⚠️ **存成 JPEG, 不是 PNG** (2026-12-05 用户要求): 同样的画面 PNG 大
+    好几倍, 而海报是给人看/给人用的。`-q:v 2` = mjpeg 的**高质量**
+    (qscale 2~31, 2 最好) —— 肉眼几乎看不出跟 PNG 的差别。
     """
     cmd = [
         ffmpeg_path(), '-y', '-v', 'quiet',
         '-ss', f'{max(0.0, seconds):.3f}',
         '-i', video_path,
         '-frames:v', '1',
+        '-c:v', 'mjpeg',
+        '-q:v', '2',
         output_path,
     ]
     # ⚠️ **Windows 上要藏起控制台窗口** (2026-12-05) —— 每张海报一个黑框
@@ -950,14 +956,17 @@ def extract_frame_at(video_path: str, seconds: float, output_path: str) -> bool:
 
 
 def poster_filename(base_name: str, index: int) -> str:
-    """海报文件名: `{视频名}_best1.png`
+    """海报文件名: `{视频名}_best1.jpg`
 
     ⚠️ **名字要洗过** (2026-12-05): 标题来自 ffprobe 的元数据, 是自由
     文本 —— `AC/DC` 会让输出路径多出一层目录 (写不进去), `12:34` 在
     Windows 上根本非法。洗完的名字跟「查看已有截图」那边对齐。
+
+    ⚠️ **扩展名是 `.jpg`** (2026-12-05 用户要求): 海报最终出图用 JPEG,
+    不是 PNG —— 同样的画面 PNG 大好几倍, 而海报是给人看/给人用的。
     """
     from video_core import safe_base_name  # noqa: PLC0415 (惰性: 免得循环导入)
-    return f'{safe_base_name(base_name)}_best{index}.png'
+    return f'{safe_base_name(base_name)}_best{index}.jpg'
 
 
 def poster_dest_for(parent: str) -> str:
