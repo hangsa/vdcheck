@@ -312,6 +312,23 @@ video, **original resolution**.
   - ⚠️ The **subject box must be scaled** into the thumbnail's coordinate
     system (`sx = METRIC_WIDTH / width`) — otherwise 「背景边缘密度」 measures
     the whole frame instead of the background.
+- **The dedup is resolution-independent too** (2026-12-05) — `frames_similar`
+  compared the subject's centre in **raw pixels** against a fixed 40 px,
+  which means different things at different resolutions:
+  | resolution | 40 px is … of the frame width |
+  |---|---|
+  | 720p | 3.1 % |
+  | 1080p | 2.1 % |
+  | 4K | **1.0 %** |
+  → the same shot was judged "different" on 4K but "the same" on 720p, so
+  「最多 N 张」 was easier to fill on 4K.
+  - Now both centres are converted to the **960-wide canvas**
+    (`video_poster.metric_center`) and compared against
+    `DEDUP_METRIC_PX = 20` = **2.08 % of the width** → **1080p behaves
+    exactly as before**, the other two join it.
+  - `FrameScore.frame_w` carries the frame width (default
+    `REFERENCE_FRAME_W` = 1920 = the historical 1080p behaviour).
+  - The area-ratio half of the rule (≤ 1.35) was already relative → unchanged.
 - **Only the middle 70 % of the video is sampled** (2026-12-05) —
   `video_poster.SAMPLE_WINDOW = 0.70`. The first 15 % (opening) and the last
   15 % (ending) have no usable frames, and decoding + JPEG-encoding +
