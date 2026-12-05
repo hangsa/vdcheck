@@ -1213,7 +1213,11 @@ def _best_frames_worker(files, output_dir, cancel_event, result_queue,
             return
         try:
             cands, tracks, w, h = vp.analyze_video(
-                info.full_path, sample_fps=sample_fps)
+                info.full_path, sample_fps=sample_fps,
+                # 只抽视频的**中间 70%** (2026-12-05) —— 片头片尾没什么
+                # 可用画面, 连解码带分析都是白做。时长从 ffprobe 的结果来
+                # (VideoInfo.duration_seconds); 没有就抽全片。
+                duration_seconds=getattr(info, 'duration_seconds', None))
         except Exception as exc:
             result_queue.put(('best_failed', (r, str(exc))))
             with lock:
@@ -1445,11 +1449,11 @@ class PosterPanel(QWidget):
         self.sample_spin = QDoubleSpinBox()
         self.sample_spin.setRange(0.2, 10.0)
         self.sample_spin.setSingleStep(0.5)
-        self.sample_spin.setValue(2.0)
+        self.sample_spin.setValue(1.0)
         self.sample_spin.setSuffix(' 帧/秒')
         self.sample_spin.setToolTip(
             '每秒采样几帧。越高越不容易漏掉好画面, 但越慢。\n'
-            '2 帧/秒 对绝大多数视频够用。')
+            '1 帧/秒 对绝大多数视频够用 (只抽视频的中间 70%)。')
         row.addWidget(self.sample_spin)
 
         row.addSpacing(15)

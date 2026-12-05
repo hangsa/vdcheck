@@ -66,6 +66,25 @@ COMPOSITION_CENTER = (0.5, 0.45)
 #: 竖屏视频的中心点略高 (人脸通常在偏上)
 COMPOSITION_CENTER_PORTRAIT = (0.5, 0.42)
 
+#: 质量指标在**多宽**的缩略图上算 (2026-12-05)
+#:
+#: 原来在**原分辨率**上算 Laplacian / Canny —— 4K 一帧要扫 830 万像素,
+#: 实测 **18.6 ms/帧**, 是整个流程的大头 (4K/10 分钟素材里占 57%)。
+#: 清晰度/亮度/对比度/边缘密度都是逐像素统计量, 在 960 宽上算结果几乎
+#: 不变, 但快 16 倍。
+#:
+#: 顺带修掉一个隐患: Laplacian 方差**随分辨率变** —— 同一段内容原生渲染,
+#: 720p 420 / 1080p 342 / 4K 294 (差 43%), 所以原来的 `/300` 满分线对 4K
+#: 偏严 (4K 视频的清晰度分会系统性偏低)。统一到 960 宽后三个分辨率都落在
+#: **~290**, 跨分辨率可比了 —— **阈值不用改**。
+METRIC_WIDTH = 960
+
+#: 只抽视频**中间**这一段 (2026-12-05) —— 前 15% 是片头、后 15% 是片尾,
+#: 基本没有可用画面, 白抽也白费时间 (解码 + JPEG 编码 + 逐帧分析都白做)。
+#:
+#: 0.70 = 中间 70%。传 `duration_seconds` 才会生效 (不知道时长就抽全片)。
+SAMPLE_WINDOW = 0.70
+
 #: 从 ffmpeg 管道里一次读多少字节 (2026-12-04)
 #:
 #: 帧与帧之间靠 JPEG 的 EOI 标记 (`\xff\xd9`) 切分 —— JPEG 的熵编码段里
@@ -503,14 +522,23 @@ def detect_faces(bgr) -> list[Face]:
 
 
 def frame_metrics(cv2, bgr, faces: list[Face]) -> tuple[float, float, float, float]:
-    """一帧的质量指标。
+    """一帧的质量指标 —— **在 `METRIC_WIDTH` 宽的缩略图上算** (2026-12-05)。
 
     返回 (laplacian 方差, 灰度均值, 灰度标准差, 背景边缘密度)。
 
     「背景边缘密度」= 主体框**以外**的区域的 Canny 边缘密度 —— 这就是
     「背景不杂乱」的量化。
+
+    ⚠️ 主体框 (`faces`) 是**原图坐标**, 这里要按缩放比例换算到缩略图
+    坐标系 —— 否则框会盖错地方, 背景边缘密度就成了「整幅图的边缘密度」。
     """
-    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    h, w = bgr.shape[:2]
+    img = bgr
+    sx = 1.0                      # 原图 → 缩略图 的横坐标缩放比
+    if w > METRIC_WIDTH:
+        sx = METRIC_WIDTH / float(w)
+        img = cv2.resize(bgr, (METRIC_WIDTH, max(1, int(round(h * sx)))))
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
     sharp = float(cv2.Laplacian(gray, cv2.CV_64F).var())
     bright = float(gray.mean())
     contrast = float(gray.std())
@@ -518,10 +546,10 @@ def frame_metrics(cv2, bgr, faces: list[Face]) -> tuple[float, float, float, flo
     if faces:
         subject = max(faces, key=lambda f: f.area)
         bg = edges.copy()
-        x0 = max(0, subject.x)
-        y0 = max(0, subject.y)
-        x1 = min(edges.shape[1], subject.x + subject.w)
-        y1 = min(edges.shape[0], subject.y + subject.h)
+        x0 = max(0, int(subject.x * sx))
+        y0 = max(0, int(subject.y * sx))
+        x1 = min(edges.shape[1], int((subject.x + subject.w) * sx))
+        y1 = min(edges.shape[0], int((subject.y + subject.h) * sx))
         if x1 > x0 and y1 > y0:
             bg[y0:y1, x0:x1] = 0
         total_bg = bg.size - ((x1 - x0) * (y1 - y0))
@@ -569,8 +597,10 @@ def ffmpeg_path() -> str:
     return get_ffmpeg_path()
 
 
-def iter_sampled_frames(video_path: str, sample_fps: float = 2.0):
-    """按 `sample_fps` 采样, 逐帧 yield (BGR ndarray, 时间戳秒)。
+def iter_sampled_frames(video_path: str, sample_fps: float = 2.0,
+                        start_seconds: float = 0.0,
+                        span_seconds: float | None = None):
+    """按 `sample_fps` 采样, 逐帧 yield (BGR ndarray, **绝对**时间戳秒)。
 
     用 ffmpeg 的 `-vf fps=N` —— 它在**解码时就丢帧**, 比「解全片再丢」
     快得多。而且 ffmpeg 的 seek 精度比 OpenCV 的 VideoCapture 好。
@@ -584,14 +614,32 @@ def iter_sampled_frames(video_path: str, sample_fps: float = 2.0):
     一小时 1080p 约 **0.4 GB**、4K 约 **1.8 GB** (实测: 采样帧约
     50~60 KB/帧, 2 fps → 7200 帧/小时)。并行几个 worker 就直接爆内存。
     现在内存里最多只有**一帧**。
+
+    **`start_seconds` / `span_seconds`** (2026-12-05): 只抽视频的中间一段
+    (片头片尾没什么可用画面)。用 ffmpeg 的**输入** `-ss` / `-t` 实现 ——
+    ffmpeg 直接从那个位置开始读, 连前 15% 的数据都不解码。
+
+    ⚠️ **时间戳是绝对的**: `-ss` 作为输入选项时, ffmpeg 会把输出时间轴
+    **重置到 0**, 所以第 k 帧的真实时刻 = `start_seconds + k / sample_fps`。
+    (下游 `extract_frame_at` 拿这个时间戳去 seek 原视频 —— 必须是绝对值。)
     """
     import numpy as np  # noqa: PLC0415
     import cv2  # noqa: PLC0415
 
-    cmd = [
-        ffmpeg_path(), '-v', 'quiet',
+    cmd = [ffmpeg_path(), '-v', 'quiet']
+    if start_seconds > 0:
+        cmd += ['-ss', f'{start_seconds:.3f}']
+    if span_seconds is not None and span_seconds > 0:
+        cmd += ['-t', f'{span_seconds:.3f}']
+    cmd += [
         '-i', video_path,
-        '-vf', f'fps={sample_fps}',
+        # ⚠️ **`round=up` 不是可选的** (2026-12-05): fps 滤镜默认
+        # `round=near`, 它挑的帧比整秒网格晚 ~0.42 秒 (24fps 下恒定偏
+        # 10~12 帧) —— 而 `extract_frame_at` 是按时间戳 seek 的, 挑的是
+        # 该时刻**之前**的帧。两者对不上 → **分析和出图的不是同一帧**
+        # (海报比被评分的那一帧早 0.4 秒, 快剪处就是另一个镜头)。
+        # `round=up` 让采样挑的帧正好等于按同一时间戳 seek 出来的帧 ✓
+        '-vf', f'fps={sample_fps}:round=up',
         '-f', 'image2pipe', '-vcodec', 'mjpeg', '-',
     ]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
@@ -618,7 +666,7 @@ def iter_sampled_frames(video_path: str, sample_fps: float = 2.0):
                 img = cv2.imdecode(np.frombuffer(frame, np.uint8),
                                    cv2.IMREAD_COLOR)
                 if img is not None:
-                    yield index, index / sample_fps, img
+                    yield index, start_seconds + index / sample_fps, img
                     index += 1
             if len(buf) > _MAX_FRAME_BYTES:
                 raise RuntimeError('ffmpeg 采样流异常 (超过 32MB 仍找不到帧尾)')
@@ -640,7 +688,10 @@ def iter_sampled_frames(video_path: str, sample_fps: float = 2.0):
 
 
 def analyze_video(video_path: str, sample_fps: float = 2.0,
-                 max_candidates: int = 50) -> tuple[list[FrameScore], list[Track], int, int]:
+                 max_candidates: int = 50,
+                 duration_seconds: float | None = None,
+                 window: float = SAMPLE_WINDOW
+                 ) -> tuple[list[FrameScore], list[Track], int, int]:
     """分析一个视频 → (候选帧, 轨迹, 画面宽, 画面高)。
 
     **阶段1 (粗筛)**: 全采样帧跑检测 + 质量指标 + 场景检测, 取 top
@@ -651,16 +702,27 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
 
     跟踪只用在候选帧上而不是全帧 —— 开销从 0.6 分钟降到 0.2 秒,
     精度一样 (见方案文档)。
+
+    **`duration_seconds`** (2026-12-05): 给了时长就**只抽中间 `window`**
+    (默认 70% —— 前 15% 是片头、后 15% 是片尾, 基本没有可用画面)。
+    不给 (或时长为 0) → 抽全片 (老行为)。
     """
     cv2 = _cv2()
     import numpy as np  # noqa: PLC0415
+
+    start = 0.0
+    span = None
+    if duration_seconds and duration_seconds > 0 and 0 < window < 1:
+        span = duration_seconds * window
+        start = (duration_seconds - span) / 2.0
 
     scored: list[FrameScore] = []
     prev_small = None
     frame_w = frame_h = 0
     raw_by_index: dict[int, tuple] = {}
 
-    for index, ts, frame in iter_sampled_frames(video_path, sample_fps):
+    for index, ts, frame in iter_sampled_frames(video_path, sample_fps,
+                                                 start, span):
         if frame_w == 0:
             frame_h, frame_w = frame.shape[:2]
         small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (160, 90))
