@@ -71,7 +71,9 @@ else:
                    check=False)
 
     def sample_cmd(path, fps=2.0):
-        return [ffmpeg, '-v', 'quiet', '-i', path, '-vf', f'fps={fps}',
+        # ⚠️ `round=up` 要跟生产代码一致 (2026-12-05) —— 这个参考实现
+        #    隔离的是「怎么读管道」, 不是「挑哪一帧」。
+        return [ffmpeg, '-v', 'quiet', '-i', path, '-vf', f'fps={fps}:round=up',
                 '-f', 'image2pipe', '-vcodec', 'mjpeg', '-']
 
     # --- 整段流的体积 (用来当内存基准) ---

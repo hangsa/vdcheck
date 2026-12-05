@@ -376,8 +376,8 @@ check('面板的输出目录默认是 poster 目录',
       .endswith('/poster'),
       f"got={_dlg._poster_panel.output_edit.text()!r}")
 check('面板参数: 最多 3 张 (默认)', _dlg._poster_panel.limit_spin.value() == 3)
-check('面板参数: 采样 2 帧/秒 (默认)',
-      abs(_dlg._poster_panel.sample_spin.value() - 2.0) < 1e-9)
+check('面板参数: 采样 1 帧/秒 (默认)',
+      abs(_dlg._poster_panel.sample_spin.value() - 1.0) < 1e-9)
 
 # --- 切模式 ---
 check('初始是定点截图模式', _dlg._poster_mode == 'snapshot')
