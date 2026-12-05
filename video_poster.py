@@ -180,6 +180,33 @@ SUBTITLE_EXCLUDE_LIMIT = 0.50
 #: 那个问题一样: 好的帧都顶到 1.0, 乘什么都还是 1.0)。
 SUBTITLE_PENALTY = 0.30
 
+# ---------------------------------------------------------------------------
+# 闭眼检测 (2026-12-05) —— 「画面里的人是不是全都闭着眼」
+# ---------------------------------------------------------------------------
+#: 睁度阈值: **睁度** (关键点附近暗块的高度 / 脸高) 低于它就算闭着眼
+#:
+#: 实测 (真实素材, 扫出 7 个有人脸的采样点):
+#:
+#: | | 睁度 |
+#: |---|---|
+#: | 真实睁眼 (脸高 410~438px) | 0.054 ~ 0.094 |
+#: | 真实睁眼 (同一张脸缩到 85~96px) | 0.055 ~ 0.075 |
+#: | 闭眼 (上面两档都试了) | 0.007 ~ 0.033 |
+#:
+#: → 0.04 落在中间, 两边都有余量。**与分辨率无关** (分母是脸高)。
+#:
+#: ⚠️ 这是在**一段户外视频**上标的 —— 你的剧集/动画可能不一样。
+#:    不准就调这个常量。
+EYE_CLOSED_THRESHOLD = 0.04
+
+#: 眼睛区域的裁剪 (相对脸框 / 相对眼睛关键点)
+EYE_CROP_W_FRAC = 0.30       # 宽 = 脸宽的 30%
+EYE_CROP_H_FRAC = 0.16       # 高 = 脸高的 16%
+EYE_CROP_DOWN_FRAC = 0.02    # 相对关键点往下偏 2% 脸高 (把眉毛挡在外面)
+
+#: 「暗块」的判定: 比 (中位数 − K × MAD) 暗的像素
+EYE_DARK_K = 1.5
+
 
 # ---------------------------------------------------------------------------
 # OpenCV 的加载 —— 必须是**惰性**的, 而且失败不能炸 import
@@ -248,6 +275,13 @@ class Face:
     w: int
     h: int
     score: float = 0.0
+    #: YuNet 给的 5 个关键点 (**原图**坐标): 右眼 / 左眼 / 鼻尖 /
+    #: 右嘴角 / 左嘴角。`None` = 检测器没给关键点 (Haar 兜底路径)。
+    #:
+    #: ⚠️ 2026-12-05 以前这些关键点被**扔掉了** —— 留着它们才能判
+    #: 「闭着眼」(见 `eye_openness`)。实测准度: 脸高 190px 时眼睛关键点
+    #: 的误差约 10px。
+    landmarks: tuple[tuple[float, float], ...] | None = None
 
     @property
     def area(self) -> int:
@@ -262,6 +296,20 @@ class Face:
     def cy(self) -> float:
         """中心 y (原图坐标)"""
         return self.y + self.h / 2.0
+
+    @property
+    def right_eye(self) -> tuple[float, float] | None:
+        """右眼中心 (原图坐标) —— 没有关键点就 None。"""
+        if not self.landmarks or len(self.landmarks) < 2:
+            return None
+        return self.landmarks[0]
+
+    @property
+    def left_eye(self) -> tuple[float, float] | None:
+        """左眼中心 (原图坐标) —— 没有关键点就 None。"""
+        if not self.landmarks or len(self.landmarks) < 2:
+            return None
+        return self.landmarks[1]
 
 
 @dataclass
@@ -284,6 +332,9 @@ class FrameScore:
     #: 这一帧「像有一排字幕」的程度 (0~1) —— 2026-12-05。
     #: 由 `subtitle_score()` 算, 打分时按它扣分 (海报上带字幕很难看)。
     subtitle: float = 0.0
+    #: 这一帧里的人**是不是全都闭着眼** —— 2026-12-05。
+    #: 闭着眼的画面当海报很难看 (看着像睡着了)。判不出来时是 False (不拒)。
+    eyes_closed: bool = False
 
     @property
     def n_faces(self) -> int:
@@ -689,10 +740,20 @@ def _detect_faces_yunet(cv2, bgr) -> list[Face]:
     for f in faces:
         x, y, fw, fh = (float(v) for v in f[:4])
         score = float(f[-1])
+        # ⚠️ **关键点要留着** (2026-12-05): YuNet 每一行是
+        #    [x, y, w, h, 右眼x, 右眼y, 左眼x, 左眼y, 鼻x, 鼻y,
+        #     右嘴角x, 右嘴角y, 左嘴角x, 左嘴角y, 置信度]
+        #    —— 眼睛那两个是判「闭着眼」的关键 (见 `eye_openness`)。
+        #    坐标要**换算回原图** (检测是在缩略图上做的)。
+        lms = None
+        if len(f) >= 15:
+            lms = tuple((float(a) / scale, float(b) / scale)
+                        for a, b in np.array(f[4:14]).reshape(5, 2))
         out.append(Face(
             x=int(x / scale), y=int(y / scale),
             w=int(fw / scale), h=int(fh / scale),
             score=score,
+            landmarks=lms,
         ))
     del np
     return out
@@ -859,6 +920,99 @@ def exclude_subtitle_frames(frames: list[FrameScore],
     (那样会弹出「没有找到合适的人物画面」, 比出带字幕的海报更糟)。
     """
     kept = [f for f in frames if f.subtitle <= limit]
+    return kept if kept else list(frames)
+
+
+def eye_openness(cv2, bgr, face: Face,
+                 eye_pt: tuple[float, float]) -> float | None:
+    """这只眼睛「睁开的程度」= **关键点附近暗块的高度 / 脸高**。
+
+    原理: 睁着的眼睛有一块**竖着的**暗色 (虹膜), 闭着的只有一条**横的**
+    细线 (睫毛)。取「离眼睛关键点最近的那个暗块」的高度, 就能量出睁多大。
+
+    ⚠️ **必须用原图** —— 检测是在 320 长边的缩略图上做的, 缩略图里的眼睛
+    只有几个像素, 什么都看不出来。
+
+    返回 **None = 判不出来** (脸太小 / 侧脸 / 被头发挡) → 这种情况
+    **不拒** (宁可放过, 也不能把好画面误杀)。
+
+    实测 (真实素材): 睁眼 0.049~0.094, 闭眼 0.007~0.033 —— 与分辨率无关
+    (分母是脸高)。
+    """
+    import numpy as np  # noqa: PLC0415 (惰性: 没装 OpenCV 也能 import 本模块)
+
+    fh = face.h
+    if fh <= 0:
+        return None
+    ex, ey = int(eye_pt[0]), int(eye_pt[1])
+    cw = max(6, int(face.w * EYE_CROP_W_FRAC))
+    ch = max(4, int(fh * EYE_CROP_H_FRAC))
+    cx = ex - cw // 2
+    cy = ey + int(fh * EYE_CROP_DOWN_FRAC) - ch // 2
+    H, W = bgr.shape[:2]
+    if cx < 0 or cy < 0 or cx + cw > W or cy + ch > H:
+        return None
+    crop = cv2.cvtColor(bgr[cy:cy + ch, cx:cx + cw], cv2.COLOR_BGR2GRAY)
+    med = float(np.median(crop))
+    # ⚠️ MAD 要有**下限** —— 否则一块均匀的区域 (MAD≈0) 会让阈值贴到
+    #    中位数上, 半张图都变成「暗块」。
+    mad = max(4.0, float(np.median(np.abs(crop - med))))
+    dark = (crop < med - EYE_DARK_K * mad).astype(np.uint8) * 255
+    n, _labels, stats, cent = cv2.connectedComponentsWithStats(dark, 8)
+    ly = ey - cy
+    best_h = 0
+    for i in range(1, n):
+        _x, _y, _w, h_, area = stats[i]
+        if area < 4:
+            continue
+        ccx, ccy = cent[i][0], cent[i][1]
+        if abs(ccx - cw / 2.0) > cw * 0.35:
+            continue        # 横向离眼睛太远
+        if abs(ccy - ly) > ch * 0.6:
+            continue        # 竖直离关键点太远 —— **眉毛在这一档**
+        if h_ > best_h:
+            best_h = int(h_)
+    if best_h < 2:
+        return None        # 太碎 → 判不出来
+    return best_h / float(fh)
+
+
+def face_eyes_closed(cv2, bgr, face: Face) -> bool:
+    """这张脸是不是**闭着眼**。
+
+    **两只都闭**才算 —— 闭一只的不算 (另一只还睁着, 人还是活的)。
+    判不出来 (没关键点 / 脸太小 / 侧脸) → False (不拒)。
+    """
+    r = face.right_eye
+    l = face.left_eye
+    if r is None or l is None:
+        return False
+    ro = eye_openness(cv2, bgr, face, r)
+    lo = eye_openness(cv2, bgr, face, l)
+    if ro is None or lo is None:
+        return False
+    return ro < EYE_CLOSED_THRESHOLD and lo < EYE_CLOSED_THRESHOLD
+
+
+def frame_eyes_closed(cv2, bgr, faces: list[Face]) -> bool:
+    """画面里的人**全都**闭着眼吗 (用户的要求)。
+
+    只要有一张脸没闭 → 就不算 (有人睁着眼看着, 海报就是活的)。
+    ⚠️ 判不出来的脸 (侧脸/太小) 也算「没闭」→ 保守, 不拒。
+    """
+    if not faces:
+        return False
+    return all(face_eyes_closed(cv2, bgr, f) for f in faces)
+
+
+def exclude_closed_eye_frames(frames: list[FrameScore]
+                              ) -> list[FrameScore]:
+    """踢掉「所有人脸都闭着眼」的帧 (2026-12-05)。
+
+    ⚠️ **全被踢光就退回全部** —— 绝不能因为「整段视频都是闭着眼」就一颗
+    都不剩 (那会弹出「没有找到合适的人物画面」)。
+    """
+    kept = [f for f in frames if not f.eyes_closed]
     return kept if kept else list(frames)
 
 
@@ -1042,7 +1196,8 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
                  duration_seconds: float | None = None,
                  window: float = SAMPLE_WINDOW,
                  cancel_event=None,
-                 exclude_subtitles: bool = False
+                 exclude_subtitles: bool = False,
+                 exclude_closed_eyes: bool = False
                  ) -> tuple[list[FrameScore], list[Track], int, int]:
     """分析一个视频 → (候选帧, 轨迹, 画面宽, 画面高)。
 
@@ -1070,6 +1225,13 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
     绝不能因为「每帧都有字幕」就一颗都不剩。
     扣分那一步 (`frame_score` 里的 `SUBTITLE_PENALTY`) **一直都在**,
     这个开关只是额外把「明显有字幕」的先踢掉。
+
+    **`exclude_closed_eyes`** (2026-12-05): True = 把「画面里的人**全都**
+    闭着眼」的帧踢掉 (闭着眼的画面当海报像睡着了)。同样有兜底: 全被踢光
+    就退回全部。判不出来的情况 (侧脸 / 脸太小) **不拒**。
+
+    ⚠️ 这两个排除都发生在**轨迹和时长加成之后** → 「谁出现得最久」的
+    统计不受影响。
     """
     cv2 = _cv2()
     import numpy as np  # noqa: PLC0415
@@ -1118,6 +1280,9 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
                 fs.clutter = clutter
                 fs.subtitle = sub
                 fs.subject = max(faces, key=lambda f: f.area)
+                # ⚠️ **闭眼检测要在原图上做** (2026-12-05): 检测是在 320
+                # 长边的缩略图上跑的, 缩略图里的眼睛只有几个像素, 量不出来。
+                fs.eyes_closed = frame_eyes_closed(cv2, frame, faces)
                 fs.score = frame_score(fs, frame_w, frame_h, portrait=portrait)
             scored.append(fs)
             if fs.subject is not None:
@@ -1131,14 +1296,6 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
     usable = [s for s in scored if s.subject is not None
               and not is_scene_cut(s.scene_corr)]
 
-    # ⚠️ **硬排除字幕帧** (2026-12-05, 用户可选): 界面上的「排除字幕」
-    #    勾上时, 字幕分超线的帧不进候选池 (海报上有字幕很难看)。
-    #    全被踢光 → 自动退回全部 (不能一颗都不剩)。
-    #    扣分那一步 (`frame_score` 里的 SUBTITLE_PENALTY) **一直都在**,
-    #    这里只是把「明显有字幕」的先踢掉。
-    if exclude_subtitles:
-        usable = exclude_subtitle_frames(usable)
-
     # 轨迹建在**全部**有脸的帧上 (不是只有 top 50) —— 「出现最久」才是真的
     tracks = build_tracks(usable, frame_w, raw_by_index, sample_fps)
 
@@ -1147,7 +1304,21 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
     for s in usable:
         s.score = frame_score(s, frame_w, frame_h, portrait=portrait,
                               duration_weight=weights.get(s.index, 1.0))
-    candidates = sorted(usable, key=lambda s: s.score, reverse=True)[:max_candidates]
+
+    # ⚠️ **排除在「轨迹 + 时长加成」之后做** (2026-12-05): 这样
+    #    「谁出现得最久」的统计**不受影响** —— 被排除的帧照样参与轨迹和
+    #    加成, 只是不进最后的候选池。
+    #    · 字幕: 扣分那一步 (`frame_score` 里的 SUBTITLE_PENALTY) 一直都在,
+    #      这里只是把「明显有字幕」的先踢掉 (界面上的「排除字幕」开关)
+    #    · 闭眼: 画面里的人**全都**闭着眼 → 不合格 (界面上的「排除闭眼」)
+    #    两者都有兜底: 全被踢光就退回全部 (不能一颗都不剩)
+    pool = usable
+    if exclude_subtitles:
+        pool = exclude_subtitle_frames(pool)
+    if exclude_closed_eyes:
+        pool = exclude_closed_eye_frames(pool)
+
+    candidates = sorted(pool, key=lambda s: s.score, reverse=True)[:max_candidates]
     candidates.sort(key=lambda s: s.index)
 
     return candidates, tracks, frame_w, frame_h

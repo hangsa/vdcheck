@@ -358,6 +358,43 @@ video, **original resolution**.
     on the poster.
   - ⚠️ MSER (OpenCV's built-in text detector) was tried and rejected:
     11.75 ms/frame (6× slower) and it did not match the filters.
+- **Closed eyes are rejected** (2026-12-05, user request) — a poster with
+  the subject's eyes shut looks like they are asleep.
+  - **YuNet gives 5 landmarks** (right eye / left eye / nose / two mouth
+    corners) — they used to be **thrown away**; they are now kept on
+    `Face.landmarks` (in **original** coordinates). Measured accuracy:
+    ~10 px on a 190 px face.
+    - ⚠️ YuNet's "right eye" is the **subject's** right = the **viewer's
+      left**. Do not hard-code which index is which.
+  - `eye_openness()` crops the eye region from the **original** frame
+    (the detection runs on a 320 px thumbnail — the eyes are a few pixels
+    there), finds the **dark blob nearest the landmark**, and returns
+    `blob height / face height`.
+    - An open eye has a **tall** dark iris; a closed one only a thin
+      horizontal lash line.
+    - The eyebrow does not interfere (the blob must be within ±35 %
+      horizontally and ±60 % vertically of the landmark) — measured.
+    - ⚠️ **The MAD needs a floor** (`max(4.0, …)`) — otherwise a uniform
+      patch makes the threshold sit on the median and half the crop
+      becomes "dark".
+    - The result is **scale free** (the denominator is the face height):
+      measured 0.049~0.094 for open eyes and 0.007~0.033 for closed
+      ones, unchanged when the same face was shrunk to 85 px.
+  - `EYE_CLOSED_THRESHOLD = 0.04` sits in the middle of that gap.
+    ⚠️ It was calibrated on **one** piece of real footage (an outdoor
+    video, 3 big faces) — it is a named constant, adjust it if the
+    user's material behaves differently.
+  - **Both eyes must be closed** for a face to count; a frame counts only
+    if **every** face is closed. Undecidable cases (no landmarks, face
+    too small, profile/occluded → the openness reads `None`) are treated
+    as **open** → never rejected.
+  - The exclusion happens **after** the tracks and the duration bonus →
+    the 「who is on screen the longest」 statistic is unaffected. Like the
+    subtitle exclusion it **falls back to everything** if that would empty
+    the pool (otherwise a video of a sleeping person would produce
+    「没有找到合适的人物画面」).
+  - Cost: ~0.2 ms per face (two small crops) → ~+30 ms on a 10-minute
+    video.
 - **Posters are JPEG, not PNG** (2026-12-05, user request) — `poster_filename`
   returns `{name}_best{N}.jpg` and `extract_frame_at` encodes with
   `-c:v mjpeg -q:v 2` (qscale 2~31, 2 = best). The **same pixels**, a much

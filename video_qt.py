@@ -1386,7 +1386,7 @@ def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
 
 def _best_frames_worker(files, output_dir, cancel_event, result_queue,
                         limit_per_video=3, sample_fps=2.0, parallel=None,
-                        exclude_subtitles=False):
+                        exclude_subtitles=False, exclude_closed_eyes=False):
     """「人物海报」的 worker (后台线程组)。
 
     ⚠️ 名字**不是** `_poster_worker` —— 那个名字已经被「下载海报」弹窗
@@ -1478,7 +1478,9 @@ def _best_frames_worker(files, output_dir, cancel_event, result_queue,
                 cancel_event=cancel_event,
                 # 「排除字幕」 (2026-12-05) —— 海报上有字幕很难看。
                 # 全被踢光会自动退回全部 (不会一颗都不剩)。
-                exclude_subtitles=exclude_subtitles)
+                exclude_subtitles=exclude_subtitles,
+                # 「排除闭眼」 (2026-12-05) —— 闭着眼的画面像睡着了。
+                exclude_closed_eyes=exclude_closed_eyes)
         except vp.AnalysisCancelled:
             # 用户点了「停止」—— **不算失败**, 也不计入进度
             return
@@ -1729,6 +1731,16 @@ class PosterPanel(QWidget):
         row.addWidget(self.subtitle_check)
 
         row.addSpacing(15)
+        # 「排除闭眼」(2026-12-05) —— 闭着眼的画面当海报像睡着了。
+        # 判据是启发式的 (YuNet 的眼睛关键点 + 暗块高度), 所以给个开关。
+        self.closed_eye_check = QCheckBox('排除闭眼')
+        self.closed_eye_check.setChecked(True)
+        self.closed_eye_check.setToolTip(
+            '不要挑画面里的人全都闭着眼的画面。\n'
+            '闭一只眼的不算 (另一只还睁着)。')
+        row.addWidget(self.closed_eye_check)
+
+        row.addSpacing(15)
         row.addWidget(QLabel('输出地址:'))
         self.output_edit = QLineEdit(self._output_dir)
         row.addWidget(self.output_edit, 1)
@@ -1847,6 +1859,7 @@ class PosterPanel(QWidget):
         self.limit_spin.setEnabled(False)
         self.sample_spin.setEnabled(False)
         self.subtitle_check.setEnabled(False)
+        self.closed_eye_check.setEnabled(False)
         for labels in self._preview_labels:
             for lbl in labels:
                 # 先图后字 —— `setPixmap` 会清掉文字 (见 _paint_row 的注释)
@@ -1856,12 +1869,13 @@ class PosterPanel(QWidget):
             target=self._run, daemon=True,
             args=(self._output_dir, self.limit_spin.value(),
                   self.sample_spin.value(), self._queue, self._cancel,
-                  self.subtitle_check.isChecked()))
+                  self.subtitle_check.isChecked(),
+                  self.closed_eye_check.isChecked()))
         self._thread.start()
         return True
 
     def _run(self, output_dir, limit, sample_fps, q, cancel_event,
-             exclude_subtitles=False) -> None:
+             exclude_subtitles=False, exclude_closed_eyes=False) -> None:
         """后台线程 —— 只往队列里放**磁盘路径**, QPixmap 留给主线程。"""
         # ⚠️ 建目录**必须走主窗口的那个口子** —— 全项目只有 4 个地方能建
         #    目录 (ensure_snapshot_dir / ensure_poster_dir / _move_files /
@@ -1874,7 +1888,8 @@ class PosterPanel(QWidget):
             return
         _best_frames_worker(self._files, output_dir, cancel_event, q,
                             limit_per_video=limit, sample_fps=sample_fps,
-                            exclude_subtitles=exclude_subtitles)
+                            exclude_subtitles=exclude_subtitles,
+                            exclude_closed_eyes=exclude_closed_eyes)
 
     def cancel(self) -> None:
         self._cancel.set()
@@ -1912,6 +1927,7 @@ class PosterPanel(QWidget):
             self.limit_spin.setEnabled(True)
             self.sample_spin.setEnabled(True)
             self.subtitle_check.setEnabled(True)
+            self.closed_eye_check.setEnabled(True)
             self._dialog._on_poster_done(done, total, cancelled)
             return True
         return False
