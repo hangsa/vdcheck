@@ -189,7 +189,7 @@ The 浏览 button picks a **parent** folder and appends the fixed subfolder (`F\
 - **`extract_frame` stays backward compatible**: `backend` is an optional keyword; the existing three-argument call is unchanged. The worker calls it **without** the `backend` keyword on the CPU path — the assertion scripts replace `video_qt.extract_frame` with three-argument fakes, and an extra `backend=None` would raise `TypeError` and silently extract **nothing**.
 - **Consecutive GPU failures turn the GPU off** (`_GPU_FAIL_THRESHOLD = 3`): if the GPU path fails three times in a row, the rest of the round goes to the CPU — otherwise every remaining file pays a ~90 ms failed attempt. The worker reports the backend actually used back to the GUI via a `('backend', …)` message.
 - **Parallel width depends on the backend**: `SNAPSHOT_PARALLEL` (CPU, up to 4) vs `SNAPSHOT_PARALLEL_GPU` (**2**, user decision) — GPU decoder instances are limited (NVDEC sessions) and the bottleneck has moved off the CPU.
-- **UI**: a 「使用 GPU」 checkbox on the snapshot dialog's top row (**checked by default**; the label was 「使用 GPU 加速」 until 2026-11-30 — 「加速」 was dropped because the GPU is not always faster, see above). The status line shows `[GPU]` or `[CPU]` so the user can see which path actually ran.
+- **UI**: a 「使用 GPU」 checkbox on the snapshot dialog's top row (**unchecked by default** — changed 2026-12-05, the user asked; the hardware decoder is **not always faster**, so the CPU path is the safe default; the label was 「使用 GPU 加速」 until 2026-11-30 — 「加速」 was dropped because the GPU is not always faster, see above). The status line shows `[GPU]` or `[CPU]` so the user can see which path actually ran.
 
 > ⚠️ **The GPU path is NOT verified on macOS.** This machine's ffmpeg lists only `videotoolbox` / `vulkan` in `-hwaccels` — **no `d3d11va`** (that is a Windows backend) — so the GPU path always fails here and falls back to the CPU. What the assertion script covers on macOS is the *logic* (probing, backend table, argument assembly, **fallback**, checkbox, parallel width, consecutive-failure switch-off). **Real GPU execution, pixel-for-pixel equality with the CPU path, and the actual speed-up must be verified on Windows** — see the checklist below.
 
@@ -202,6 +202,42 @@ The 浏览 button picks a **parent** folder and appends the fixed subfolder (`F\
 
 
 **Timepoint rows** (2026-11-04) — each timepoint is a **group**: `[QLineEdit][× delete]`, and a **reverse** one also carries a bold **`R`** label in front (forward ones carry **no** label). The kind is **正** (from the start) or **逆** (from the end: the actual capture moment is `duration_seconds - entered`, so it is computed **per video**). The kind is chosen **when adding** — the `+` button carries a menu (正时间点 / 逆时间点). The three defaults are 正 / 正 / **逆** (the third one, `00:01:00:00`, is a minute from the end). A reverse timepoint is stored with an **`R` marker** (`R00:01:00:00`) — that is what ends up in the file name (`…_t3_R00-01-00-00.png`), so the type survives and 正/逆 with the same number never collide. The grid header renders it as `T3: R00-01-00-00` — **the same shape as the file name**. **Every timepoint can be deleted, including the defaults** (this replaced the old "no delete button" rule — the user asked for it).
+
+**Timepoint drag-reorder** (2026-12-05, user request) — the timepoint
+groups can be **dragged into a different order**.
+- **Each group is now a `TimePointRow` container** (`[≡ handle][R][edit][×]`).
+  The three widgets used to be laid out **flat** in `self._tp_layout` — with
+  no "group" object there was **nothing to drag**. `TimePointGroup` keeps
+  the old fields (`kind` / `label` / `edit` / `delete_btn`) **and** points at
+  its `row`; the assertion scripts still use `first_widget()` / `edit` /
+  `delete_btn` unchanged.
+- **The handle is a separate widget** (`_DragHandle`), not the whole group:
+  pressing inside the `QLineEdit` means **select text** and pressing the
+  `×` means **delete** — neither can double as a drag. The grip is
+  **painted** (three small bars), not a text glyph: a symbol like `≡` is
+  missing from some Windows fonts (宋体), a drawn grip is identical
+  everywhere.
+- **Drag payload**: `QMimeData` with `_TIMEPOINT_MIME` =
+  `application/x-vdcheck-timepoint` carrying the **group index**. The drop
+  side is the pointer's position over the target row: **left half = insert
+  before**, **right half = insert after** (a blue bar marks it).
+- ⚠️ **`QLayout` geometry is updated on the next event-loop pass**, not by
+  `insertWidget` itself → `move_time_point` calls
+  `self._tp_layout.activate()` so the swap is visible immediately.
+- **The grid's columns follow the new order** — but the **thumbnails stay
+  with their own timepoint** (`SnapshotGridModel.reorder_time_columns` +
+  `SnapshotDelegate.reorder_columns` remap `(row, col)` → `(row, new col)`).
+  The mapping is by **group id** (`TimePointGroup.gid`), not by token
+  value: two timepoints can carry the **same** value, and then a token
+  lookup is ambiguous.
+- ⚠️ **While a round is in flight (`running` / `paused`) the grid's columns
+  are NOT reordered** — the worker's column index comes from
+  `enumerate(tokens)` **at launch time**, so moving a column mid-round
+  would paste the extracted frames into the wrong cells. The inputs may
+  still be reordered (the next round picks the new order up).
+- The **drag handle is disabled while extracting** (`_set_time_points_enabled`).
+- 「查看已有截图」's columns come from the **directory**, not from the input
+  boxes → `_tp_col_gids` is empty there and a drag does **not** touch them.
 
 **Three snapshot buttons** — the dialog's top row carries 查看已有截图 / 清除截图 / 开始截图, and they are deliberately **different jobs**:
 - **开始截图** extracts frames and **overwrites** the files on disk. Unchanged since 2026-10-27.
