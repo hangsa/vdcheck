@@ -1278,6 +1278,14 @@ PARTNAME_HINTS = ('partname', 'part_name', '分集', '集名', '期数', '话数
 # 文件名里的非法字符 (Windows 那套) —— 一律换成 _
 _ILLEGAL_NAME_CHARS = re.compile(r'[\\/:*?"<>|]')
 
+#: Windows 的**保留文件名** —— 在这些名字上根本写不出文件 (2026-12-05)
+#:
+#: `CON` / `PRN` / `AUX` / `NUL` / `COM1`~`COM9` / `LPT1`~`LPT9`。
+#: ⚠️ 保留名看的是**主干** (扩展名前面那截) —— `CON.txt` 也写不出来。
+_WINDOWS_RESERVED_NAMES = ({'CON', 'PRN', 'AUX', 'NUL'}
+                            | {f'COM{i}' for i in range(1, 10)}
+                            | {f'LPT{i}' for i in range(1, 10)})
+
 
 def safe_base_name(name: str, fallback: str = 'video') -> str:
     """把一个名字变成**能当文件名**的字符串 (2026-12-05)。
@@ -1285,17 +1293,26 @@ def safe_base_name(name: str, fallback: str = 'video') -> str:
     - Windows 那套非法字符 (`\ / : * ? " < > |`) → `_`
     - 连续空白 → 一个空格; 首尾空白和点去掉 (Windows 不让文件名以点结尾)
     - 太长 → 截到 120 (跟 `render_filename` 一个口径)
+    - **Windows 保留名** (`CON` / `NUL` / `COM1`…) → 前面加一个下划线
     - 洗完是空的 → `fallback`
 
     ⚠️ **元数据标题不能直接当文件名** —— ffprobe 的 `title` 标签是用户/
     片方的自由文本, 里面出现 `AC/DC` 或 `12:34` 是常事。带 `/` 的标题会
     让输出路径多出一层目录 (写不进去), 带 `:` 的在 Windows 上根本非法。
+
+    ⚠️ **Windows 保留名** (2026-12-05 补): `CON` / `PRN` / `AUX` / `NUL` /
+    `COM1`~`COM9` / `LPT1`~`LPT9` 在 Windows 上**根本写不出文件** ——
+    `CON.txt` 也不行 (保留名看的是**主干**)。洗完撞上了就在前面加 `_`。
     """
     cleaned = _ILLEGAL_NAME_CHARS.sub('_', str(name or ''))
     cleaned = re.sub(r'\s+', ' ', cleaned).strip().strip('. ')
     if len(cleaned) > 120:
         cleaned = cleaned[:120].rstrip('. ')
-    return cleaned or fallback
+    cleaned = cleaned or fallback
+    # Windows 保留名 (大小写不敏感) → 前面加一个下划线
+    if cleaned.split('.')[0].upper() in _WINDOWS_RESERVED_NAMES:
+        cleaned = '_' + cleaned
+    return cleaned
 
 # 认得的图片扩展名 (用来判断 URL 后缀能不能直接用)
 _IMAGE_EXTS = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif',

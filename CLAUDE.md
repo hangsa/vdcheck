@@ -262,16 +262,11 @@ video, **original resolution**.
 > 📖 **功能逻辑的技术说明**（流水线全图、每个判据的数字、实测数据、代码地图）
 > 在 [`docs/人物海报.md`](docs/人物海报.md)。下面记的是**取舍与坑**。
 >
-> ⚠️ **正在优化**（2026-12-05）—— 审查文档 [`docs/人物海报方案审查与优化建议.docx`](docs/人物海报方案审查与优化建议.docx)
+> ⚠️ **优化中**（2026-12-05）—— 审查文档 [`docs/人物海报方案审查与优化建议.docx`](docs/人物海报方案审查与优化建议.docx)
 > 逐条核对后定了三份文档：[`人物海报优化方案.md`](docs/人物海报优化方案.md)（核对 + 取舍）·
 > [`人物海报优化spec.md`](docs/人物海报优化spec.md)（实现规格）·
 > [`人物海报优化实施计划.md`](docs/人物海报优化实施计划.md)（任务分解）。
-> **核对中发现的 4 个问题里有一个是方向性的**：主体框 = **脸框**
-> （`max(faces, key=area)`），而脸框面积在横屏 16:9 下最多只占画面 **42%**
-> → 「面积上限 50%」**永远够不到**（上次「75%→50%」对横屏剧集是空转），
-> 而真正在打分的下限 3%（= 脸高 26.7%）把**全身/中景打死**
-> （实测：全身 8% → 主体性 0.33，怼脸 60% → 1.00）。
-> → 主体性要改成**景别**（脸高占画面高）。详见 spec §1.1。
+> **Phase 1 已落地**（判据大改，见下）；Phase 2（两阶段采样）/ 3（工程细节）/ 4 待做。
 
 - **Entry is INSIDE the snapshot dialog**, not the main window. The user's flow is
   「检测 → 进弹窗 → 出图」→ the file list is the **same** `video_results`, so
@@ -301,28 +296,61 @@ video, **original resolution**.
     screen the whole time but scores poorly on composition/quality could
     **never** be picked. Now the tracks are built over **all** frames with a
     face, the duration bonus is applied, and only then is the top-N cut made.
-    `video_poster.duration_weights()` is the shared helper.
-  - Scoring weights: 主体性 0.30 / 清晰度 0.20 / 构图 0.15 / 亮度 0.15 /
-    对比度 0.10 / 干净度 0.10, then × the duration bonus (up to +50 %).
-  - **主体性 = 面积项 × 0.7 + 脸数项 × 0.3** (`subject_score`) — the area
-    part is **1.0 only between `SUBJECT_MIN_AREA_RATIO` (3 %) and
-    `SUBJECT_MAX_AREA_RATIO`**, and falls off on both sides.
-    - ⚠️ **The upper bound is 50 % (2026-12-05, user request)** — it was
-      **75 %**. A subject filling more than half the frame (a 怼脸
-      close-up) now gets discounted. At 75 % the subject score is 0.533.
-    - ✅ **Both transitions are SMOOTH** (2026-12-05, the user asked):
-      the old formulas had a **cliff** at each bound (upper: 50.0 % →
-      1.000, 50.1 % → 0.643 — a 36-point drop; lower: 3.0 % → 1.000,
-      2.9 % → 0.483).
-      `_oversize_area_part()` blends the old curve in with a
-      **smoothstep** over `MAX` … `MAX × SUBJECT_OVERSIZE_RAMP` (1.5),
-      `_undersize_area_part()` over `MIN / SUBJECT_UNDERSIZE_RAMP` …
-      `MIN` — zero slope at both ends, so both joins are C¹ continuous.
-      **Past the ramps the old formulas are used unchanged** → 「占满
-      画面」 still scores exactly 0.475, and a 2 % face still scores
-      exactly what it used to.
+    `video_poster.duration_norm()` is the shared helper (0~1, **renamed**
+    from `duration_weights` which returned a 1.0~1.5 multiplier).
+  - Scoring weights (2026-12-05): 主体性 0.30 / 清晰度 0.20 / 构图 0.15 /
+    亮度 0.10 / 对比度 0.05 / **干净度 0.20**, **plus** the duration bonus
+    (up to **+0.12**, additive).
+  - ⚠️ **The score no longer clamps at 1.0** (2026-12-05) — it used to, and
+    the weight sum is *exactly* 1.00, so the clamp ate **both** the duration
+    bonus (it only worked below raw 0.667 → the better the frame, the less
+    the bonus mattered) **and** the subtitle penalty (on a maxed-out frame
+    the penalty was compressed to **0** → a subtitled frame tied with a
+    clean one). Measured: **4 of 9** output frames scored exactly 1.000 →
+    the ranking was effectively dead. Now: additive bonus, additive
+    penalty, **only the lower bound is clamped**.
+  - **主体性 = 景别项 × 0.7 + 脸数项 × 0.3** (`subject_score`) — **the
+    criterion changed on 2026-12-05 from 「脸框面积占比」 to 「景别」
+    (face height / frame height)**.
+    - ⚠️ **Why**: the subject box **is** the face box (`max(faces, key=area)`),
+      and a face box covers at most **42 %** of a 16:9 frame → the old
+      「面积上限 50 %」 was **unreachable** (the earlier 「75 % → 50 %」
+      change was a **no-op** for landscape material), while the *lower*
+      bound (3 % = a face 26.7 % of the frame height) **killed every
+      full-body / medium shot**. Measured: a full-body shot scored **0.33**
+      and a 怼脸 **1.00** — the exact opposite of 「别选怼脸」.
+    - Now (`shot_score`): face height ≤ **0.08** → 0.80 (远景/全身 is a
+      **legal** poster), **0.08–0.36 → 1.00** (the sweet spot),
+      > 0.36 → smooth drop to **0.20**, face filling the frame → **0.05**.
+    - ⚠️ **「我不需要特写海报」** (user, 2026-12-05) → the close-up band is
+      punished **hard** (0.20 / 0.05, not a mild discount). 65 % of the
+      faces in the test material are close-ups → a mild penalty loses.
+    - ✅ Both ends are **smooth** (smoothstep, zero slope at every seam).
     - The face-count part: **1~2 faces → 1.0**, from 3 faces on it drops
       by 0.25 per extra face → **group scenes are effectively excluded**.
+  - ⚠️ **「画面干净」was never actually implemented** (2026-12-05) —
+    `clutter_score` divided the edge density by **30**, but the measured
+    density is **0.000–0.084** (two orders of magnitude off) → the score
+    was always 0.997–1.000 and **never discriminated**. Now the limit is
+    **0.05** (measured 95th percentile 0.063) and the weight went
+    0.10 → **0.20**: a frame with a burned-in system-prompt box drops from
+    0.997 to **0.00**.
+  - ⚠️ **The scene-cut filter is gone** (2026-12-05) — it *dropped* every
+    frame whose correlation with the previous sample was < 0.7, i.e. the
+    **first frame of every shot** (which at 1 fps is often the good one).
+    Now: `build_shots()` only **groups** the frames into shots, and a cut
+    costs `TRANSITION_PENALTY` instead of the frame.
+    - ⚠️ **The grouping must run on the WHOLE sampled sequence**, not on the
+      candidate pool: candidates are sparse, so the cut points *between*
+      them are missing → the whole clip becomes one shot → 「one poster per
+      shot」 leaves **1 poster per video** (measured).
+    - ⚠️ **Diversity is applied at the pool level** (`diversify_by_shot`):
+      one frame per shot. Doing it later (in `select_best`) lets the top-50
+      be monopolised by one long scene → again only 1 poster.
+  - ⚠️ **Across shots, only the time interval is checked** (`_too_close`) —
+    the geometric test (subject position + area) wrongly rejects the same
+    face in a different shot (measured: 6 of 8 candidates were the same face
+    in different shots).
   - 「画面干净」 = 背景不杂乱 (Canny edge density **outside** the subject box)
     + 没有转场模糊 (scene-cut detection **and** low Laplacian variance).
   - 「人物在画面中央」 = distance from the subject-box centre to the golden
@@ -362,9 +390,17 @@ video, **original resolution**.
       final `clamp`, the same trap as the duration bonus).
     - The 「排除字幕」 checkbox (default **on**) additionally drops the
       frames above `SUBTITLE_EXCLUDE_LIMIT` from the candidate pool.
-      `exclude_subtitle_frames()` **falls back to everything** if that
-      would empty the pool — a video with subtitles in every frame must
-      still produce posters, not 「没有找到合适的人物画面」.
+      ⚠️ **The fallback changed on 2026-12-05**: it used to fall back to
+      **everything**, which produces **subtitled posters** — and 「无字幕」
+      is a hard requirement. Now it falls back to the **least-bad** batch
+      (subtitle score within `SUBTITLE_FALLBACK_MARGIN` of the lowest) and
+      marks them `subtitle_suspect` → the preview shows a
+      **「可能含字幕」 badge**.
+    - ⚠️ **Measured**: on real drama footage the exclusion cuts the
+      candidate pool from 41/44/25 frames down to **8/8/8** → the fallback
+      is common, so the badge matters. And a 1 fps sample **cannot see** the
+      gaps between subtitles — re-sampling the candidate's neighbourhood at
+      8 fps finds **6–16× more** subtitle-free frames (Phase 2).
   - Cost: **~2.0 ms/frame** at 4K (measured), and only on frames that
     **have a face** → ~+4 % on a 10-minute 4K video.
   - ⚠️ **Soft subtitles need nothing** — an external `.srt` or an
@@ -374,6 +410,15 @@ video, **original resolution**.
     11.75 ms/frame (6× slower) and it did not match the filters.
 - **Closed eyes are rejected** (2026-12-05, user request) — a poster with
   the subject's eyes shut looks like they are asleep.
+  - ⚠️ **The judgement is now on the SUBJECT's face** (2026-12-05), not
+    「all faces in the frame」: the old `all(...)` rule let a frame through
+    where the **lead had their eyes shut but a bystander didn't**.
+    `subject_eyes_closed()` judges the biggest face.
+  - ⚠️ **Normalised per person** (`apply_eye_normalization`): a person with
+    naturally narrow eyes may only reach 0.02–0.03 → the fixed 0.04
+    threshold would reject them **every single time**. The limit is now
+    `min(absolute, 0.35 × that person's own 90th percentile)`; tracks with
+    fewer than 10 samples use the absolute threshold only.
   - **YuNet gives 5 landmarks** (right eye / left eye / nose / two mouth
     corners) — they used to be **thrown away**; they are now kept on
     `Face.landmarks` (in **original** coordinates). Measured accuracy:
@@ -444,12 +489,20 @@ video, **original resolution**.
     `…` never shows and the slot is blank. Same in `start()`.
   - The 「正在停止…」 line is **held** by a `_poster_stopping` flag — the
     stage messages that arrive after 停止 must not make the line flicker.
-- **Poster file names are sanitised** (2026-12-05) — the title comes from
-  ffprobe metadata and is **free text**: `AC/DC` would add a directory level
-  to the output path (unwritable) and `12:34` is illegal on Windows.
-  `video_core.safe_base_name()` replaces the Windows-illegal characters with
-  `_`, collapses whitespace, strips leading/trailing dots and truncates to
-  120 chars.
+- **Poster file names are sanitised** (2026-12-05) — the name comes from
+  ffprobe metadata / the file name and is **free text**: `AC/DC` would add a
+  directory level to the output path (unwritable) and `12:34` is illegal on
+  Windows. `video_core.safe_base_name()` replaces the Windows-illegal
+  characters with `_`, collapses whitespace, strips leading/trailing dots,
+  truncates to 120 chars and **escapes the Windows reserved names**
+  (`CON` / `NUL` / `COM1`… — those cannot be written at all, not even
+  `CON.txt`).
+  - ⚠️ **`_best{N}` → `_p{N}`** (2026-12-05): it is 「the Nth one」, not
+    「the best one」.
+  - ⚠️ **The base name is the FILE-NAME stem, not the metadata title**
+    (2026-12-05): series metadata titles are often the same for every
+    episode → two episodes collide → the second file becomes
+    `剧名_p1_1.jpg` (episode number and poster index mixed together).
 - **Portrait (竖屏) is handled in four places** (2026-12-05) — everything
   below used to assume a landscape frame:
   1. **Composition centre** — `analyze_video` now derives `portrait =
@@ -639,6 +692,9 @@ user-visible side of the same list is in `docs/产品文档.md` §3.5.1
 6. **The dedup threshold is 2.08 % of the frame width** (`DEDUP_METRIC_PX`
    = 20 px on the 960-wide canvas) — chosen so that **1080p behaves exactly
    as it always did**. Tighten/loosen it and 4K + 720p follow.
+   - ⚠️ **It only applies WITHIN a shot** (2026-12-05): across shots only the
+     minimum time interval (`DEDUP_MIN_INTERVAL` = 3 s) is checked — the
+     same face centred in a different shot is a **different picture**.
 7. **The snapshot feature still does not sanitise file names** — 人物海报
    does (`video_core.safe_base_name`), but the snapshot writer **and** its
    readers (`parse_snapshot_filename` / `scan_existing_snapshots`) would
@@ -648,6 +704,12 @@ user-visible side of the same list is in `docs/产品文档.md` §3.5.1
    over *all* frames with a face, the cap only decides how many frames are
    considered at the end; the real limit is `select_best`'s dedup. Raising
    it buys little.
+9. **The shot-size (景别) bands were calibrated by eye on 3 clips** — 0.08 /
+   0.36 / 0.54. They came from looking at real drama frames (a face at 37 %
+   of the frame height is a *half-body* shot and a fine poster; at 56 % it is
+   a close-up the user does not want). **More material → recalibrate**; the
+   eval script prints the shot-size distribution of the output for exactly
+   that reason.
 
 **Poster dialog** — `PosterDialog(QDialog)`, opened from the main window's 下载海报 button (**the button is hidden as of 2026-11-28 — the entry is closed, the code is kept**). It reads a **spreadsheet of poster links** and downloads the images; it is **independent of the video scan** (no `video_results` needed).
 - **Modeless** (`setModal(False)` + `show()`, not `exec()`): 「下载海报」and 「视频检测」are two **separate features** that merely share the main window. With the poster dialog open the main window still scans, sorts and moves files. The main window keeps the dialog in `self._poster_dialog` (a modeless dialog must be referenced or Python GC takes it away) and re-raises the existing one instead of opening a second. `finished(int)` → `_on_poster_dialog_finished(result=0)` — the slot **must** accept the int, or PySide raises and the reference is never cleared.

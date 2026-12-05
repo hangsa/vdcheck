@@ -1497,25 +1497,23 @@ def _best_frames_worker(files, output_dir, cancel_event, result_queue,
 
         _stage(r, info.title, '选片')
 
-        # 「出现时间长」→ 给主体性加权 (analyze_video 里已经算过一次,
-        # 这里按**竖屏**的构图中心再算一遍 —— 见 frame_score 的 portrait)
-        weight_of = vp.duration_weights(cands, tracks)
-
-        rescored = []
-        for fs in cands:
-            fs.score = vp.frame_score(fs, w, h,
-                                      portrait=(h > w),
-                                      duration_weight=weight_of.get(fs.index, 1.0))
-            rescored.append(fs)
-
-        picked = vp.select_best(rescored, limit=limit_per_video)
+        # ⚠️ **不再重算一遍分数** (2026-12-05): `analyze_video` 里已经带
+        #    「出现时长」的加成算过一次了 —— 这里再算一遍结果**完全相同**
+        #    (权重只取决于轨迹), 纯浪费。(旧代码用的是 `duration_weights`
+        #    的 1.0~1.5 乘数, 还会被 `frame_score` 末尾的 clamp 吃掉。)
+        picked = vp.select_best(cands, limit=limit_per_video)
 
         _stage(r, info.title, '出图')
 
-        # 抽成**原分辨率**的 PNG
+        # 抽成**原分辨率**的 JPEG
         paths: list[str] = []
         scores: list[float] = []
-        base = os.path.splitext(info.title)[0] or 'video'
+        suspects: list[bool] = []
+        # ⚠️ **基础名用「文件名主干」, 不用元数据 title** (2026-12-05):
+        #    剧集的元数据 title 常常整季一样 → 同批里两个视频撞名 →
+        #    第二张变成 `剧名_best1_1.jpg` (集数和海报序号混在一起)。
+        #    文件名主干自带集号 → 天然不撞。
+        base = os.path.splitext(os.path.basename(info.full_path))[0] or 'video'
         for i, fs in enumerate(picked, 1):
             if cancel_event.is_set():
                 break
@@ -1524,9 +1522,10 @@ def _best_frames_worker(files, output_dir, cancel_event, result_queue,
             if vp.extract_frame_at(info.full_path, fs.timestamp, out_path):
                 paths.append(out_path)
                 scores.append(fs.score)
+                suspects.append(bool(getattr(fs, 'subtitle_suspect', False)))
 
         if paths:
-            result_queue.put(('best_result', (r, paths, scores)))
+            result_queue.put(('best_result', (r, paths, scores, suspects)))
         elif not picked:
             result_queue.put(('best_failed', (r, '没有找到合适的人物画面')))
         else:
@@ -1706,15 +1705,17 @@ class PosterPanel(QWidget):
         row.addWidget(QLabel('张'))
 
         row.addSpacing(15)
-        row.addWidget(QLabel('采样:'))
+        row.addWidget(QLabel('粗筛采样:'))
         self.sample_spin = QDoubleSpinBox()
         self.sample_spin.setRange(0.2, 10.0)
         self.sample_spin.setSingleStep(0.5)
         self.sample_spin.setValue(1.0)
         self.sample_spin.setSuffix(' 帧/秒')
         self.sample_spin.setToolTip(
-            '每秒采样几帧。越高越不容易漏掉好画面, 但越慢。\n'
-            '1 帧/秒 对绝大多数视频够用 (只抽视频的中间 70%)。')
+            '**粗筛**阶段每秒采样几帧 —— 越高越不容易漏掉好画面, 但越慢。\n'
+            '1 帧/秒 对绝大多数视频够用 (只抽视频的中间 70%)。\n'
+            '候选出来之后还会在候选附近**加密重采样** (固定 8 帧/秒), '
+            '所以这里不用调太高。')
         row.addWidget(self.sample_spin)
 
         row.addSpacing(15)
@@ -1907,8 +1908,11 @@ class PosterPanel(QWidget):
             self._dialog._on_poster_stage(name, stage, done)
             return True
         if kind == 'best_result':
-            row, paths, scores = msg[1]
-            self._results[row] = list(zip(paths, scores))
+            payload = msg[1]
+            row, paths, scores = payload[0], payload[1], payload[2]
+            # ⚠️ 第四个元素 = 「可能含字幕」标记 (兜底选出来的帧)
+            flags = payload[3] if len(payload) > 3 else [False] * len(paths)
+            self._results[row] = [(p, s, f) for p, s, f in zip(paths, scores, flags)]
             self._paint_row(row)
             return True
         if kind == 'best_failed':
@@ -1956,7 +1960,9 @@ class PosterPanel(QWidget):
         items = self._results.get(row, [])
         for i, lbl in enumerate(labels):
             if i < len(items):
-                path, score = items[i]
+                path, score = items[i][0], items[i][1]
+                # 第三个元素 = 「可能含字幕」标记 (旧的结果只有两元组)
+                suspect = len(items[i]) > 2 and bool(items[i][2])
                 pix = QPixmap(path)
                 if not pix.isNull():
                     # 按比例**装进**预览框 (不是「缩到同样宽」) ——
@@ -1965,9 +1971,23 @@ class PosterPanel(QWidget):
                     scaled = pix.scaled(self.PREVIEW_W, self.PREVIEW_H,
                                         Qt.KeepAspectRatio,
                                         Qt.SmoothTransformation)
+                    # ⚠️ **「可能含字幕」角标** (2026-12-05): 兜底选出来的
+                    #    帧 (全片都有字幕时挑的最不坏的那张) 要标出来 ——
+                    #    「无字幕」是硬需求, 但不是每段素材都做得到, 得让
+                    #    用户知道这一张**可能**有字幕。
+                    tip = f'{os.path.basename(path)}\n评分 {score * 100:.1f}'
+                    if suspect:
+                        _p = QPainter(scaled)
+                        _p.fillRect(0, 0, 46, 18, QColor(255, 140, 0))
+                        _p.setPen(QColor(255, 255, 255))
+                        _f = QFont(self.font())
+                        _f.setPointSize(8)
+                        _p.setFont(_f)
+                        _p.drawText(3, 14, '字幕?')
+                        _p.end()
+                        tip += '\n⚠ 可能含字幕（这一段找不到完全没字幕的画面）'
                     lbl.setPixmap(scaled)
-                    lbl.setToolTip(
-                        f'{os.path.basename(path)}\n评分 {score * 100:.1f}')
+                    lbl.setToolTip(tip)
                 else:
                     lbl.setText('读不出')
             else:

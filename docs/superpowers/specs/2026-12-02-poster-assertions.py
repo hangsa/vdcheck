@@ -60,12 +60,18 @@ else:
 
 
 # ---------------------------------------------------------------------------
-section('场景切换检测')
+section('镜头分组 (2026-12-05: 转场检测不再淘汰帧, 只做分组)')
 # ---------------------------------------------------------------------------
-check('相关性 0.9 → 不是转场', not vp.is_scene_cut(0.9))
-check('相关性 0.5 → 是转场', vp.is_scene_cut(0.5))
-check('相关性 0.69 (阈值下) → 是转场', vp.is_scene_cut(0.69))
-check('相关性 0.71 (阈值上) → 不是转场', not vp.is_scene_cut(0.71))
+check('★ `is_scene_cut` 已经删掉了 (被 build_shots 取代)',
+      not hasattr(vp, 'is_scene_cut'))
+check('镜头切换门槛 = 0.55', vp.SHOT_CUT_THRESHOLD == 0.55,
+      f'got={vp.SHOT_CUT_THRESHOLD}')
+_shots = [vp.FrameScore(index=i, timestamp=float(i), scene_corr=c)
+          for i, c in enumerate([1.0, 0.9, 0.3, 0.9, 0.9])]
+vp.build_shots(_shots)
+check('相关性 0.9/0.9/0.3/0.9/0.9 → 分成 2 个镜头',
+      [s.shot_id for s in _shots] == [0, 0, 1, 1, 1],
+      f"got={[s.shot_id for s in _shots]}")
 
 
 # ---------------------------------------------------------------------------
@@ -98,11 +104,19 @@ check('亮度: 均值 0 → 0 分', vp.brightness_score(0) == 0.0)
 check('对比度: 标准差 60 → 满分', vp.contrast_score(60) == 1.0)
 check('对比度: 标准差 0 → 0 分', vp.contrast_score(0) == 0.0)
 check('干净度: 边缘密度 0 → 满分', vp.clutter_score(0) == 1.0)
-check('干净度: 边缘密度 30 → 0 分', vp.clutter_score(30) == 0.0)
+# ⚠️ **2026-12-05: 除数 30 → 0.05** —— 原来的 30 差了两个数量级
+#    (实测密度 0.000~0.084), 干净分永远是 0.997~1.000 → **这一项从不做区分**
+check('干净度满分线 = 0.05 (2026-12-05 改, 原来 30 差两个数量级)',
+      vp.CLUTTER_DENSITY_LIMIT == 0.05, f'got={vp.CLUTTER_DENSITY_LIMIT}')
+check('干净度: 边缘密度 0.05 → 0 分', vp.clutter_score(0.05) == 0.0)
+check('★ 干净分**不再是常数**: 密度 0.005 → 0.90, 密度 0.086 → 0',
+      abs(vp.clutter_score(0.005) - 0.90) < 1e-6
+      and vp.clutter_score(0.086) == 0.0,
+      f"got={vp.clutter_score(0.005):.4f} / {vp.clutter_score(0.086):.4f}")
 
 
 # ---------------------------------------------------------------------------
-section('主体性: 面积占比 + 脸数')
+section('主体性: 景别 (脸高占比) + 脸数')
 # ---------------------------------------------------------------------------
 F = vp.Face
 
@@ -111,123 +125,96 @@ def f_at(x, y, w, h):
     return F(x=x, y=y, w=w, h=h, score=0.9)
 
 
-big = f_at(400, 300, 300, 300)      # 1080p 里占比 ~7.7%
-check('适中面积 → 高分', vp.subject_score(big, 1920, 1080, 1) > 0.9,
-      f"got={vp.subject_score(big, 1920, 1080, 1):.3f}")
-tiny = f_at(10, 10, 20, 20)
-check('太小 → 分数打折', vp.subject_score(tiny, 1920, 1080, 1)
-      < vp.subject_score(big, 1920, 1080, 1))
-huge = f_at(0, 0, 1900, 1070)
-check('太大 (怼脸) → 分数打折', vp.subject_score(huge, 1920, 1080, 1)
-      < vp.subject_score(big, 1920, 1080, 1))
+def face_with_height(ratio, h=1080):
+    """造一个「脸高占画面高 **ratio**」的脸。"""
+    fh = int(ratio * h)
+    return F(x=100, y=100, w=int(fh * 0.75), h=fh, score=0.9)
+
+
+_chest = face_with_height(0.15)      # 胸像 (甜区)
+_wide = face_with_height(0.04)        # 全身/远景
+_close = face_with_height(0.55)       # 特写
+check('★ 胸像 (脸高 15%) → 满分',
+      vp.subject_score(_chest, 1080, 1) > 0.99,
+      f"got={vp.subject_score(_chest, 1080, 1):.3f}")
+check('★ 全身 (脸高 4%) → 只轻微扣分 (**不是打死**)',
+      vp.subject_score(_wide, 1080, 1) > 0.75,
+      f"got={vp.subject_score(_wide, 1080, 1):.3f}")
+check('★ 特写 (脸高 55%) → **严惩** (用户: 我不需要特写海报)',
+      vp.subject_score(_close, 1080, 1) < 0.6,
+      f"got={vp.subject_score(_close, 1080, 1):.3f}")
+check('★ 特写必须输给胸像',
+      vp.subject_score(_chest, 1080, 1) > vp.subject_score(_close, 1080, 1))
 check('1 张脸 vs 3 张脸 → 1 张更高',
-      vp.subject_score(big, 1920, 1080, 1) > vp.subject_score(big, 1920, 1080, 3))
-check('没人 → 0 分', vp.subject_score(None, 1920, 1080, 0) == 0.0)
+      vp.subject_score(_chest, 1080, 1) > vp.subject_score(_chest, 1080, 3))
+check('没人 → 0 分', vp.subject_score(None, 1080, 0) == 0.0)
+check('★ 新签名只收 3 个参数 (旧的 4 参调用必须 TypeError)',
+      vp.subject_score.__code__.co_argcount == 3,
+      f"got={vp.subject_score.__code__.co_argcount}")
 
 # ---------------------------------------------------------------------------
-# 主体面积占比的**上限**: 2026-12-05 用户要求从 75% 降到 50%
-# (主体占满半个画面 = 怼脸特写 → 开始扣分)
+# 景别曲线 (2026-12-05): 主体性改判「脸高占画面高」
+# 旧的是「脸框**面积**占比」—— 脸框面积在横屏下最多占画面 42%, 上限永远
+# 够不到, 而下限 (3% = 脸高 26.7%) 把全身/中景全打死。
 # ---------------------------------------------------------------------------
-check('主体面积占比上限 = 50% (2026-12-05 改)',
-      vp.SUBJECT_MAX_AREA_RATIO == 0.50,
-      f'got={vp.SUBJECT_MAX_AREA_RATIO}')
+check('甜区下限 = 0.08', vp.SUBJECT_MIN_FACE_H_RATIO == 0.08,
+      f'got={vp.SUBJECT_MIN_FACE_H_RATIO}')
+check('甜区上限 = 0.36 (超过 = 特写)', vp.SUBJECT_MAX_FACE_H_RATIO == 0.36,
+      f'got={vp.SUBJECT_MAX_FACE_H_RATIO}')
+check('平滑系数 = 1.5', vp.SUBJECT_SHOT_RAMP == 1.5,
+      f'got={vp.SUBJECT_SHOT_RAMP}')
+check('远景/全身 的下限分 = 0.80 (**不是 0**)',
+      vp.SUBJECT_SHOT_MIN_FLOOR == 0.80, f'got={vp.SUBJECT_SHOT_MIN_FLOOR}')
+check('特写的上限分 = 0.20 (用户: 不需要特写海报)',
+      vp.SUBJECT_SHOT_MAX_FLOOR == 0.20, f'got={vp.SUBJECT_SHOT_MAX_FLOOR}')
+check('大特写的分 = 0.05', vp.SUBJECT_SHOT_HARD_FLOOR == 0.05,
+      f'got={vp.SUBJECT_SHOT_HARD_FLOOR}')
 
 
-def face_with_ratio(ratio, w=1920, h=1080):
-    """造一个面积占比**正好**是 ratio 的正方形脸。"""
-    side = int((ratio * w * h) ** 0.5)
-    return F(x=100, y=100, w=side, h=side, score=0.9)
+def shot(r):
+    return vp.shot_score(r)
 
 
-_half = face_with_ratio(0.50)
-_60 = face_with_ratio(0.60)
-_75 = face_with_ratio(0.75)
-_full = face_with_ratio(1.00)
-check('占比 50% → 满分 (边界上不扣分)',
-      vp.subject_score(_half, 1920, 1080, 1) > 0.99,
-      f"got={vp.subject_score(_half, 1920, 1080, 1):.3f}")
-check('占比 60% → 打折 (75% 时代这里是满分)',
-      vp.subject_score(_60, 1920, 1080, 1) < 0.9,
-      f"got={vp.subject_score(_60, 1920, 1080, 1):.3f}")
-check('占比 75% → 打折 (75% 时代这里是满分)',
-      vp.subject_score(_75, 1920, 1080, 1) < 0.9,
-      f"got={vp.subject_score(_75, 1920, 1080, 1):.3f}")
-check('占比越大分越低 (单调)',
-      vp.subject_score(_half, 1920, 1080, 1)
-      > vp.subject_score(_60, 1920, 1080, 1)
-      > vp.subject_score(_75, 1920, 1080, 1)
-      > vp.subject_score(_full, 1920, 1080, 1))
-check('占比 3% 以下仍然打折 (下限没动)',
-      vp.subject_score(face_with_ratio(0.02), 1920, 1080, 1)
-      < vp.subject_score(_half, 1920, 1080, 1))
+_min = vp.SUBJECT_MIN_FACE_H_RATIO
+_max = vp.SUBJECT_MAX_FACE_H_RATIO
+_rlo = _min / vp.SUBJECT_SHOT_RAMP
+_rhi = _max * vp.SUBJECT_SHOT_RAMP
 
-# ---------------------------------------------------------------------------
-# 上限那边的过渡要**平滑** (2026-12-05): 原来是 `MAX/ratio × 0.5` ——
-# 在 50% 那里有个断崖 (1.000 → 0.643, 一下掉 36 分)
-# ---------------------------------------------------------------------------
-check('平滑段的系数 = 1.5 (过渡到上限的 1.5 倍 = 75%)',
-      vp.SUBJECT_OVERSIZE_RAMP == 1.5,
-      f'got={vp.SUBJECT_OVERSIZE_RAMP}')
+check('★ 甜区里恒为 1.0', all(abs(shot(r) - 1.0) < 1e-9
+                             for r in (_min, 0.15, _max)))
+check('★ 远景档的下限 = 0.80', abs(shot(_rlo) - 0.80) < 1e-6,
+      f'got={shot(_rlo):.4f}')
+check('★ 特写档的下限 = 0.20', abs(shot(_rhi) - 0.20) < 1e-6,
+      f'got={shot(_rhi):.4f}')
+check('★ 脸占满画面 = 0.05', abs(shot(1.0) - 0.05) < 1e-6,
+      f'got={shot(1.0):.4f}')
 
 
-def area_part(ratio):
-    """面积项 —— 跟 `subject_score` 里算的完全一样。"""
-    if ratio < vp.SUBJECT_MIN_AREA_RATIO:
-        return vp._undersize_area_part(ratio)
-    if ratio > vp.SUBJECT_MAX_AREA_RATIO:
-        return vp._oversize_area_part(ratio)
-    return 1.0
+def _slope(f, x, h=1e-6):
+    return (f(x + h) - f(x - h)) / (2 * h)
 
 
-_max = vp.SUBJECT_MAX_AREA_RATIO
-check('★ 边界处**没有跳变** (以前是 1.000 → 0.643)',
-      abs(area_part(_max) - area_part(_max + 1e-9)) < 1e-6,
-      f"跳变={abs(area_part(_max) - area_part(_max + 1e-9)):.2e}")
-check('★ 边界处的斜率接近 0 (平着接上去, 不是折下去)',
-      abs(area_part(_max + 0.01) - 1.0) < 0.01,
-      f"过线 1% 之后={area_part(_max + 0.01):.4f}")
-check('★ 单调递减',
-      all(area_part(_max + i * 0.005) >= area_part(_max + (i + 1) * 0.005)
-          for i in range(200)))
-check('★ 过渡段之后跟**旧公式**一模一样 (0.75 起)',
-      all(abs(area_part(r) - max(0.0, _max / r) * 0.5) < 1e-12
-          for r in (0.75, 0.8, 0.9, 1.0, 1.5, 2.0)))
-check('★ 占满画面还是扣得很狠 (面积项 0.25 → 主体性 0.475)',
-      abs(vp.subject_score(face_with_ratio(1.0), 1920, 1080, 1) - 0.475)
-      < 1e-3,
-      f"got={vp.subject_score(face_with_ratio(1.0), 1920, 1080, 1):.4f}")
-check('★ 过线 1% 不再是「一下掉 36 分」',
-      abs(vp.subject_score(face_with_ratio(0.51), 1920, 1080, 1)
-          - vp.subject_score(_half, 1920, 1080, 1)) < 0.02,
-      f"got={vp.subject_score(face_with_ratio(0.51), 1920, 1080, 1):.4f}")
-
-# ---------------------------------------------------------------------------
-# 下限那边**对称**地改平滑 (2026-12-05 用户要求): 原来 3% 那里也有个
-# 断崖 (3.0% → 1.000, 2.9% → 0.483)
-# ---------------------------------------------------------------------------
-check('下限的平滑系数 = 1.5 (过渡到下限的 1/1.5 = 2%)',
-      vp.SUBJECT_UNDERSIZE_RAMP == 1.5,
-      f'got={vp.SUBJECT_UNDERSIZE_RAMP}')
-
-_min = vp.SUBJECT_MIN_AREA_RATIO
-check('★ 下限处**没有跳变** (以前是 1.000 → 0.483)',
-      abs(area_part(_min - 1e-9) - area_part(_min)) < 1e-6,
-      f"跳变={abs(area_part(_min - 1e-9) - area_part(_min)):.2e}")
-check('★ 下限处的斜率接近 0 (平着接上去)',
-      abs(area_part(_min - 0.001) - 1.0) < 0.02,
-      f"过线 0.1% 之后={area_part(_min - 0.001):.4f}")
-check('★ 单调递增',
-      all(area_part(_min / 1.5 + i * 0.0005)
-          <= area_part(_min / 1.5 + (i + 1) * 0.0005) for i in range(30)))
-check('★ 2% 之下跟**旧公式**一模一样',
-      all(abs(area_part(r) - r / vp.SUBJECT_MIN_AREA_RATIO * 0.5) < 1e-12
-          for r in (0.02, 0.015, 0.01, 0.005, 0.001)))
-check('★ 2% 处的值跟旧公式一致 (0.333)',
-      abs(area_part(0.02) - 0.02 / vp.SUBJECT_MIN_AREA_RATIO * 0.5) < 1e-12)
-check('★ 过线 0.1% 不再是「一下掉一半」',
-      abs(vp.subject_score(face_with_ratio(0.029), 1920, 1080, 1)
-          - vp.subject_score(face_with_ratio(0.03), 1920, 1080, 1)) < 0.02,
-      f"got={vp.subject_score(face_with_ratio(0.029), 1920, 1080, 1):.4f}")
+check('★ 5 个接缝处斜率都 ≈ 0 (C¹ 连续)',
+      all(abs(_slope(shot, x)) < 1e-3
+          for x in (0.0, _rlo, _min, _max, _rhi)),
+      ' slopes=' + str([round(_slope(shot, x), 6)
+                        for x in (0.0, _rlo, _min, _max, _rhi)]))
+check('★ 接缝处**没有跳变**',
+      all(abs(shot(x) - shot(x + 1e-9)) < 1e-6
+          for x in (_rlo, _min, _max, _rhi)))
+check('★ 特写段单调递减',
+      all(shot(_max + i * 0.002) >= shot(_max + (i + 1) * 0.002)
+          for i in range(60)))
+check('★ 远景段单调递增',
+      all(shot(_rlo + i * 0.0004) <= shot(_rlo + (i + 1) * 0.0004)
+          for i in range(60)))
+check('★ 全身 (脸高 4%) 不再被打死 (旧实现 0.31)',
+      vp.subject_score(face_with_height(0.04), 1080, 1) > 0.75,
+      f"got={vp.subject_score(face_with_height(0.04), 1080, 1):.3f}")
+check('★ 特写 (脸高 55%) 输给胸像 (旧实现: 特写 1.00 / 胸像 0.50)',
+      vp.subject_score(face_with_height(0.55), 1080, 1)
+      < vp.subject_score(face_with_height(0.15), 1080, 1),
+      f"got={vp.subject_score(face_with_height(0.55), 1080, 1):.3f}")
 
 
 # ---------------------------------------------------------------------------
@@ -235,27 +222,32 @@ section('整帧评分')
 # ---------------------------------------------------------------------------
 fs = vp.FrameScore(
     index=0, timestamp=0.0,
-    faces=[f_at(700, 300, 400, 400)],
-    sharpness=250.0, brightness=130.0, contrast=55.0, clutter=5.0,
+    faces=[f_at(700, 300, 200, 200)],      # 脸高 200/1080 = 胸像 (甜区)
+    sharpness=250.0, brightness=130.0, contrast=55.0,
+    clutter=0.005,                          # ⚠️ 干净度的**新刻度**
     scene_corr=1.0,
 )
 fs.subject = fs.faces[0]
 s = vp.frame_score(fs, 1920, 1080)
 check('好帧得分 > 0.7', s > 0.7, f'got={s:.3f}')
-check('分在 0~1 之间', 0.0 <= s <= 1.0, f'got={s:.3f}')
-blurry = vp.FrameScore(index=1, timestamp=1.0, faces=[f_at(700, 300, 400, 400)],
+check('★ 分**不小于 0** (上限不再截断 —— 加成要能超过 1.0)',
+      s >= 0.0, f'got={s:.3f}')
+check('★ 加成后分数**可以 > 1**',
+      vp.frame_score(fs, 1920, 1080, duration_norm=1.0) > 1.0,
+      f"got={vp.frame_score(fs, 1920, 1080, duration_norm=1.0):.3f}")
+blurry = vp.FrameScore(index=1, timestamp=1.0, faces=[f_at(700, 300, 200, 200)],
                        sharpness=10.0, brightness=130.0, contrast=55.0,
-                       clutter=5.0, scene_corr=1.0)
+                       clutter=0.005, scene_corr=1.0)
 blurry.subject = blurry.faces[0]
 check('模糊帧得分更低', vp.frame_score(blurry, 1920, 1080) < s)
-messy = vp.FrameScore(index=2, timestamp=2.0, faces=[f_at(700, 300, 400, 400)],
+messy = vp.FrameScore(index=2, timestamp=2.0, faces=[f_at(700, 300, 200, 200)],
                        sharpness=250.0, brightness=130.0, contrast=55.0,
-                       clutter=28.0, scene_corr=1.0)
+                       clutter=0.028, scene_corr=1.0)
 messy.subject = messy.faces[0]
 check('杂乱帧得分更低', vp.frame_score(messy, 1920, 1080) < s)
-dark = vp.FrameScore(index=3, timestamp=3.0, faces=[f_at(700, 300, 400, 400)],
+dark = vp.FrameScore(index=3, timestamp=3.0, faces=[f_at(700, 300, 200, 200)],
                      sharpness=250.0, brightness=40.0, contrast=55.0,
-                     clutter=5.0, scene_corr=1.0)
+                     clutter=0.005, scene_corr=1.0)
 dark.subject = dark.faces[0]
 check('过暗帧得分更低', vp.frame_score(dark, 1920, 1080) < s)
 check('没人脸 → 0 分',
@@ -343,9 +335,9 @@ check('采样 0 → 兜底 1.0', vp.sample_interval_seconds(25, 0) == 1.0)
 # ---------------------------------------------------------------------------
 section('文件名')
 # ---------------------------------------------------------------------------
-check('海报文件名格式', vp.poster_filename('我的视频', 1) == '我的视频_best1.jpg',
+check('海报文件名格式', vp.poster_filename('我的视频', 1) == '我的视频_p1.jpg',
       f"got={vp.poster_filename('我的视频', 1)!r}")
-check('第 2 张', vp.poster_filename('x', 2) == 'x_best2.jpg')
+check('第 2 张', vp.poster_filename('x', 2) == 'x_p2.jpg')
 
 
 # ---------------------------------------------------------------------------

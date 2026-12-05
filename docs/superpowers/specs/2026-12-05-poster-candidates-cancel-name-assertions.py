@@ -56,22 +56,22 @@ HAVE_FFMPEG = bool(FFMPEG) and (
 # ---------------------------------------------------------------------------
 section('3. 文件名清洗 (不需要素材)')
 # ---------------------------------------------------------------------------
-check('斜杠 → 下划线', vp.poster_filename('AC/DC', 1) == 'AC_DC_best1.jpg',
+check('斜杠 → 下划线', vp.poster_filename('AC/DC', 1) == 'AC_DC_p1.jpg',
       f"got={vp.poster_filename('AC/DC', 1)!r}")
-check('冒号 → 下划线', vp.poster_filename('12:34', 1) == '12_34_best1.jpg',
+check('冒号 → 下划线', vp.poster_filename('12:34', 1) == '12_34_p1.jpg',
       f"got={vp.poster_filename('12:34', 1)!r}")
 _illegal = 'a<b>c|d"e*f?g\\h'
 _illegal_out = vp.poster_filename(_illegal, 1)
 check('Windows 那套非法字符全换掉',
-      _illegal_out == 'a_b_c_d_e_f_g_h_best1.jpg', f'got={_illegal_out!r}')
+      _illegal_out == 'a_b_c_d_e_f_g_h_p1.jpg', f'got={_illegal_out!r}')
 check('空标题 → 兜底 video',
-      vp.poster_filename('', 1) == 'video_best1.jpg',
+      vp.poster_filename('', 1) == 'video_p1.jpg',
       f"got={vp.poster_filename('', 1)!r}")
 check('全是非法字符 → 换成下划线 (不是空名, 不需要兜底)',
-      vp.poster_filename('///', 1) == '____best1.jpg',
+      vp.poster_filename('///', 1) == '____p1.jpg',
       f"got={vp.poster_filename('///', 1)!r}")
 check('普通名字不受影响',
-      vp.poster_filename('我的视频', 2) == '我的视频_best2.jpg',
+      vp.poster_filename('我的视频', 2) == '我的视频_p2.jpg',
       f"got={vp.poster_filename('我的视频', 2)!r}")
 
 from video_core import safe_base_name  # noqa: E402
@@ -156,7 +156,7 @@ if cands:
           any(t.total_seconds <= 3.0 for t in tracks),
           f'got={[round(t.total_seconds, 2) for t in tracks]}')
 
-    weights = vp.duration_weights(cands, tracks)
+    weights = vp.duration_norm(cands, tracks)
     decoy_ts = [5.0, 6.0, 7.0]
     long_ts = [c.timestamp for c in cands
                if all(abs(c.timestamp - d) > 0.5 for d in decoy_ts)]
@@ -169,8 +169,8 @@ if cands:
               f'got t={best.timestamp:.2f} score={best.score:.3f}')
         main_idx = min(cands, key=lambda c: abs(c.timestamp - long_ts[0])).index
         w_main = weights.get(main_idx)
-        check('主角的帧拿到更高的时长加成 (接近 1.5)',
-              w_main is not None and w_main > 1.2, f'got={w_main}')
+        check('主角的帧拿到更高的时长加成 (归一化后接近 1.0)',
+              w_main is not None and w_main > 0.8, f'got={w_main}')
 
 # ---------------------------------------------------------------------------
 section('2. 「停止」在分析途中生效')

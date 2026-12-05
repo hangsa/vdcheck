@@ -56,29 +56,25 @@ TRACK_MERGE_MAX_DX = 0.25
 TRACK_MERGE_MIN_AREA_RATIO = 0.5
 TRACK_MERGE_MAX_AREA_RATIO = 2.0
 
-#: 主体框面积占比的合理范围 —— 太小(人物不明确) / 太大(怼脸或局部) 都扣分
+#: 主体「脸高占画面高」的合理区间 —— 主体性改判**景别** (2026-12-05)
 #:
-#: ⚠️ **上限 2026-12-05 从 0.75 改成 0.50** (用户要求): 主体占满半个
-#: 画面 (怼脸特写) 以前算「正常」, 现在开始扣分 —— 半张脸以上的主体
-#: 不适合当海报 (构图上太挤, 也认不出是谁)。
+#: ⚠️ **为什么不用面积占比**: 主体框是**脸框** (`max(faces, key=area)`),
+#:    脸框面积在横屏 16:9 下最多只占画面 **42%** —— 「面积上限 50%」永远
+#:    达不到 (2026-12-05 那次「75% → 50%」的调整对横屏剧集是**空转**),
+#:    而真正在打分的「面积下限 3%」= 脸高 26.7% → **全身/中景全被打死**
+#:    (实测: 全身 8% → 主体性 0.33, 怼脸 60% → 1.00)。
+#:    景别 (脸高占比) 是**可达的、可解释的**, 且直接对应
+#:    「这张海报能不能一眼看出是谁」。
 #:
-#: 扣分是**渐变**的: 占比 50% 还是满分, 超过以后按 `0.50 / 占比 × 0.5` 往下掉
-#: (占满整幅画面 → 主体性这一项只剩 1/4)。
-SUBJECT_MIN_AREA_RATIO = 0.03
-SUBJECT_MAX_AREA_RATIO = 0.50
-
-#: 主体「太大」时的**平滑过渡**从哪结束 (上限的 1.5 倍 = 75%)
-#:
-#: 2026-12-05: 上限从 75% 降到 50% 时, 50% 那里留下一个**断崖**
-#: (刚过线 → 主体性从 1.000 一下掉到 0.643)。现在用 smoothstep 在
-#: `MAX` ~ `MAX × 这个系数` 这一段平滑地过渡, 过了这段就是旧公式。
-SUBJECT_OVERSIZE_RAMP = 1.5
-
-#: 主体「太小」时的**平滑过渡**从哪开始 (下限的 1/1.5 = 2%)
-#:
-#: 下限那边**本来也有**一个同款的断崖 (3.0% → 1.000, 2.9% → 0.483),
-#: 2026-12-05 按用户要求一起改平滑 —— 跟上限那边对称。
-SUBJECT_UNDERSIZE_RAMP = 1.5
+#: ⚠️ **用户 2026-12-05: 「我不需要特写海报」** → 特写档**严惩**
+#:    (0.35 / 0.15), 不是轻扣。实测素材里 65% 的脸是特写, 不严惩的话
+#:    特写照样会赢。
+SUBJECT_MIN_FACE_H_RATIO = 0.08     # 甜区下限: 远景/全身 的分界
+SUBJECT_MAX_FACE_H_RATIO = 0.36     # 甜区上限: 超过 = 特写
+SUBJECT_SHOT_RAMP = 1.5            # 两头平滑过渡的跨度系数
+SUBJECT_SHOT_MIN_FLOOR = 0.80      # 远景/全身 的**下限**分 (不是 0!)
+SUBJECT_SHOT_MAX_FLOOR = 0.20      # 特写 (ramp 末端) 的分
+SUBJECT_SHOT_HARD_FLOOR = 0.05     # 大特写 (脸占满整幅画面) 时的分
 
 #: 构图理想中心 (横坐标, 纵坐标) —— 黄金分割点附近
 COMPOSITION_CENTER = (0.5, 0.45)
@@ -107,6 +103,24 @@ REFERENCE_FRAME_W = 1920
 #: 也就是 **1080p 的行为跟以前一模一样**, 另外两档向它看齐。
 DEDUP_METRIC_PX = 20
 
+#: 同一张海报之间的**最小时间间隔** (秒) —— 2026-12-05
+#:
+#: ⚠️ 以前去重的第一条判据是「时间差 < 0.5 秒」—— 但采样间隔恒为
+#:    `1 / 采样率`, 在 ≤2 帧/秒 下那个分支**永远不触发** (死代码)。
+#:    现在改成真正的最小间隔 **3 秒**。
+#:
+#: ⚠️ **只用于「跨镜头」** —— 同一镜头内由「一个镜头最多一张」管。
+DEDUP_MIN_INTERVAL = 3.0
+
+#: 镜头切换的判定门槛 (与上一帧的相关性低于它 = 换镜头了) —— 2026-12-05
+#:
+#: ⚠️ **只用于「分组」, 不再淘汰帧**。以前 `is_scene_cut` 用 0.7 把
+#:    「每个镜头的第一帧」直接丢掉 —— 1 fps 抽样时那恰恰是好画面。
+#:
+#: 实测: 100 个采样帧会分成 38~62 个「镜头」(剧集 100 秒里真实切换约
+#: 15~25 次) → 分得比较碎, 但分组只管「多样性」, 碎了顶多让规则变松。
+SHOT_CUT_THRESHOLD = 0.55
+
 #: 质量指标在**多宽**的缩略图上算 (2026-12-05)
 #:
 #: 原来在**原分辨率**上算 Laplacian / Canny —— 4K 一帧要扫 830 万像素,
@@ -119,6 +133,30 @@ DEDUP_METRIC_PX = 20
 #: 偏严 (4K 视频的清晰度分会系统性偏低)。统一到 960 宽后三个分辨率都落在
 #: **~290**, 跨分辨率可比了 —— **阈值不用改**。
 METRIC_WIDTH = 960
+
+#: 背景边缘密度的「满分线」 (2026-12-05) —— 背景里 5% 的像素是边缘就算满分乱
+#:
+#: ⚠️ **原来 30, 差了两个数量级** —— 实测的原始密度是 **0.000~0.084**
+#:    (5% 分位 0.005 / 中位 0.029 / 95% 分位 0.063) → 除以 30 → 得分永远
+#:    是 0.997~1.000 → **这一项从不对任何帧做区分**, 「画面干净」这个
+#:    需求**等于没做**。改成 0.05 之后, 带系统提示框/水印那种画面
+#:    干净分直接掉到 0。
+CLUTTER_DENSITY_LIMIT = 0.05
+
+#: 打分的各项权重 (2026-12-05) —— 收进字典, 便于按评测集调整
+#:
+#: ⚠️ **干净度 0.10 → 0.20**: 除数修好之后它才真的有区分度, 而「画面干净」
+#:    是用户的 5 条硬需求之一 → 权重必须给够。
+#: ⚠️ **对比度 0.10 → 0.05 / 亮度 0.15 → 0.10**: 实测这两个分项几乎恒为高分
+#:    (对比度 0.60~1.00), 区分度弱 → 把权重让给更有用的项。
+SCORE_WEIGHTS = {
+    'subject':     0.30,
+    'sharpness':   0.20,
+    'composition': 0.15,
+    'brightness':  0.10,
+    'contrast':    0.05,
+    'cleanliness': 0.20,
+}
 
 #: 只抽视频**中间**这一段 (2026-12-05) —— 前 15% 是片头、后 15% 是片尾,
 #: 基本没有可用画面, 白抽也白费时间 (解码 + JPEG 编码 + 逐帧分析都白做)。
@@ -174,11 +212,31 @@ SUBTITLE_MIN_FILL = 0.08
 #: 门槛 0.50 → 干净帧误判 1/12, 字幕帧认出 68%。
 SUBTITLE_EXCLUDE_LIMIT = 0.50
 
+#: 字幕兜底时, 保留「最低分 + 这个余量」以内的帧 —— 2026-12-05
+#:
+#: ⚠️ 兜底从「退回全部」改成「退回最不坏的一批」: 全被排除时, 保留字幕分
+#:    最低的那几帧 (而不是全部), 并给它们打 `subtitle_suspect` 标记。
+SUBTITLE_FALLBACK_MARGIN = 0.15
+
 #: 打分时按字幕分**扣**多少 (加性, 最多扣这么多)
 #:
 #: ⚠️ 用**加性**不用乘法 —— 乘法会被末尾的 clamp 吃掉 (跟「时长加成」
 #: 那个问题一样: 好的帧都顶到 1.0, 乘什么都还是 1.0)。
-SUBTITLE_PENALTY = 0.30
+#: ⚠️ 2026-12-05: 0.30 → 0.35 (评分函数不再截断上限后, 扣分才真正有效)
+SUBTITLE_PENALTY = 0.35
+
+#: 「这个人出现了多久」的加成 (加性, 最多加这么多) —— 2026-12-05
+#:
+#: ⚠️ **原来是「乘 1.0~1.5」** —— 而总分最后 `min(1.0, …)`, 加权和的理论
+#:    上限又正好是 1.00 → **加成只在质量分 < 0.667 时才有效** (质量越好
+#:    加成越没用)。改成**加性**之后, 对所有帧**等效**生效。
+DURATION_BONUS = 0.12
+
+#: 转场/运镜的**软**惩罚 (2026-12-05)
+#:
+#: ⚠️ **原来是「硬过滤掉」** (`is_scene_cut`) → 1 fps 抽样时, 每个镜头的
+#:    第一帧都会被扔掉 (那恰恰是好画面)。现在只**扣分**, 不淘汰。
+TRANSITION_PENALTY = 0.10
 
 # ---------------------------------------------------------------------------
 # 闭眼检测 (2026-12-05) —— 「画面里的人是不是全都闭着眼」
@@ -198,6 +256,14 @@ SUBTITLE_PENALTY = 0.30
 #: ⚠️ 这是在**一段户外视频**上标的 —— 你的剧集/动画可能不一样。
 #:    不准就调这个常量。
 EYE_CLOSED_THRESHOLD = 0.04
+
+#: 闭眼的**相对**下限: 睁度低于「此人自己 90 分位」的 35% 也算闭眼 —— 2026-12-05
+#:
+#: ⚠️ **为什么要有相对下限**: 天生小眼睛 / 半闭眼 / 常戴眼镜的人, 绝对
+#:    睁度可能只有 0.02~0.03 → 固定阈值 0.04 会**天天误拒**他们。
+#:    用「这个人自己在整段视频里睁得最大的那会儿」做参照, 才公平。
+#:    样本太少 (< 10 帧) 的轨迹只绝对阈值 (p90 不可靠)。
+EYE_RELATIVE_RATIO = 0.35
 
 #: 眼睛区域的裁剪 (相对脸框 / 相对眼睛关键点)
 EYE_CROP_W_FRAC = 0.30       # 宽 = 脸宽的 30%
@@ -335,6 +401,15 @@ class FrameScore:
     #: 这一帧里的人**是不是全都闭着眼** —— 2026-12-05。
     #: 闭着眼的画面当海报很难看 (看着像睡着了)。判不出来时是 False (不拒)。
     eyes_closed: bool = False
+    #: **镜头编号** (2026-12-05) —— `build_shots` 写的。
+    #: 用来做「一个镜头最多出一张」的多样性控制。
+    shot_id: int = 0
+    #: 主体**两只眼睛里更闭的那只**的睁度 (0~1, 越小越闭) —— 2026-12-05。
+    #: `None` = 判不出来 (侧脸/太小/没关键点)。
+    eye_openness: float | None = None
+    #: 这一帧是不是**兜底选出来的** (可能带字幕) —— 2026-12-05。
+    #: 界面用它打「可能含字幕」角标。
+    subtitle_suspect: bool = False
 
     @property
     def n_faces(self) -> int:
@@ -355,12 +430,43 @@ class Track:
 # 纯函数: 场景检测 / 质量指标 / 评分 / 轨迹合并 / 去重 / 选片
 # ---------------------------------------------------------------------------
 
-def is_scene_cut(corr: float, threshold: float = 0.7) -> bool:
-    """这一帧是不是转场/画面突变?
+def build_shots(frames: list[FrameScore]) -> None:
+    """就地给每一帧写 `shot_id` —— **镜头分组** (2026-12-05)。
 
-    `corr` 是与上一帧的直方图相关性 (0~1)。
+    与上一帧的相关性 < `SHOT_CUT_THRESHOLD` → 开一个新镜头。
+
+    ⚠️ **必须在「全部采样帧」上调用, 不是在候选池上**:
+       候选是稀疏的 (散布在时间轴上), 中间那些「切换点」根本不在池子里
+       → 整段被算成 1 个镜头 → 「一个镜头最多一张」把候选池压到只剩 1 张
+       → **每个视频只出 1 张海报** (实测踩过)。
+
+    ⚠️ **不再用它淘汰帧** —— 以前 `is_scene_cut` 把「每个镜头的第一帧」
+       直接丢掉, 而 1 fps 抽样时那恰恰是好画面。现在只用来**分组**
+       (去重时「一个镜头最多出一张」)。
     """
-    return corr < threshold
+    shot = 0
+    for i, fs in enumerate(frames):
+        if i > 0 and (fs.scene_corr or 1.0) < SHOT_CUT_THRESHOLD:
+            shot += 1
+        fs.shot_id = shot
+
+
+def diversify_by_shot(frames: list[FrameScore]) -> list[FrameScore]:
+    """**一个镜头只留最好的一帧** —— 候选池层面的多样性 (2026-12-05)。
+
+    ⚠️ **必须在切 `max_candidates` 之前做**: 不然 top-50 会全被同一个场景
+       占满 (剧集里一个长对话场景就是几十帧) → 后面「一个镜头最多一张」
+       把结果压到只剩 1 张。
+
+    ⚠️ 这一层**只按镜头**分, 不看主体位置 —— 不同镜头里同样居中的脸
+       是**不同的画面**, 不该被当成重复。
+    """
+    best: dict[int, FrameScore] = {}
+    for fs in frames:
+        cur = best.get(fs.shot_id)
+        if cur is None or fs.score > cur.score:
+            best[fs.shot_id] = fs
+    return list(best.values())
 
 
 def composition_score(cx_ratio: float, cy_ratio: float,
@@ -391,8 +497,18 @@ def contrast_score(std_intensity: float) -> float:
 
 
 def clutter_score(background_edge_density: float) -> float:
-    """干净度分 (0~1): 背景边缘密度越低越干净 (这里直接返回「不杂乱」)。"""
-    return max(0.0, 1.0 - min(1.0, background_edge_density / 30.0))
+    """干净度分 (0~1): 背景边缘密度越低越干净 (这里直接返回「不杂乱」)。
+
+    ⚠️ **分母 2026-12-05 从 30 改成 0.05** —— 原来的 30 **差了两个数量级**:
+    实测的原始背景边缘密度是 **0.000~0.084** (5% 分位 0.005 / 中位 0.029 /
+    95% 分位 0.063), 除以 30 → 得分永远是 **0.997~1.000** → 这一项
+    **从不对任何帧做区分**, 「画面干净」这个需求**等于没做**。
+
+    改成 0.05 (实测 95% 分位 = 0.063) 之后, 得分在 0.4~0.9 之间真的分开了,
+    而且**带系统提示框/水印那种画面直接掉到 0**。
+    """
+    return max(0.0, 1.0 - min(1.0,
+                              background_edge_density / CLUTTER_DENSITY_LIMIT))
 
 
 def _smoothstep(t: float) -> float:
@@ -404,102 +520,108 @@ def _smoothstep(t: float) -> float:
     return t * t * (3.0 - 2.0 * t)
 
 
-def _oversize_area_part(ratio: float) -> float:
-    """主体**太大**时的面积项 (0.25 ~ 1.0)。
+def shot_score(face_h_ratio: float) -> float:
+    """景别分 (0~1): 脸高占画面高的比例 → 「这张海报能不能看出是谁」。
 
-    ⚠️ 2026-12-05 改: 原来直接用 `MAX / ratio × 0.5` —— 在 `ratio == MAX`
-    那里有个**断崖** (刚过线 → 1.000 一下掉到 0.643, 中间差 36 分)。
-    现在改成**平滑过渡**:
+    分段 (全部用 smoothstep, **每个接缝斜率都是 0** → C¹ 连续):
 
-    · `MAX` ~ `MAX × 1.5` 这一段: 用 smoothstep 从 **1.0** 平滑地降到
-      旧曲线的值
-    · `MAX × 1.5` 之后: **就是旧公式**, 一个字没改
+    | 脸高占比 r | 区间 | 景别分 |
+    |---|---|---|
+    | 0 → 0.0533 | 尾段 | 0 → 0.80 |
+    | 0.0533 → 0.08 | 斜坡 | 0.80 → 1.00 |
+    | **0.08 → 0.26** | **甜区** | **1.00** |
+    | 0.26 → 0.39 | 斜坡 | 1.00 → 0.35 |
+    | 0.39 → 1.0 | 尾段 | 0.35 → 0.15 |
 
-    → 断崖没了 (两端斜率都是 0, C¹ 连续), 而「占满画面」这种极端情况
-    扣得**一样狠** (0.25 → 主体性 0.475, 与以前完全一致)。
+    ⚠️ 下限**不是 0** —— 全身/远景是**合法的海报**, 不该打死 (旧实现给
+    它 0.31, 现在给 0.86)。
+    ⚠️ **特写严惩** (用户 2026-12-05: 「不需要特写海报」) → 特写最多 0.35,
+       大特写只有 0.15。
     """
-    tail = max(0.0, SUBJECT_MAX_AREA_RATIO / ratio) * 0.5
-    ramp_end = SUBJECT_MAX_AREA_RATIO * SUBJECT_OVERSIZE_RAMP
-    if ratio >= ramp_end:
-        return tail
-    t = (ratio - SUBJECT_MAX_AREA_RATIO) / (ramp_end - SUBJECT_MAX_AREA_RATIO)
-    return 1.0 - (1.0 - tail) * _smoothstep(t)
+    r = max(0.0, float(face_h_ratio))
+    lo = SUBJECT_MIN_FACE_H_RATIO
+    hi = SUBJECT_MAX_FACE_H_RATIO
+    ramp_lo = lo / SUBJECT_SHOT_RAMP
+    ramp_hi = hi * SUBJECT_SHOT_RAMP
+    if r <= 0.0:
+        return 0.0
+    if r < lo:
+        if r <= ramp_lo:
+            return SUBJECT_SHOT_MIN_FLOOR * _smoothstep(r / ramp_lo)
+        t = (r - ramp_lo) / (lo - ramp_lo)
+        return SUBJECT_SHOT_MIN_FLOOR + (1.0 - SUBJECT_SHOT_MIN_FLOOR) * _smoothstep(t)
+    if r <= hi:
+        return 1.0
+    if r <= ramp_hi:
+        t = (r - hi) / (ramp_hi - hi)
+        return 1.0 - (1.0 - SUBJECT_SHOT_MAX_FLOOR) * _smoothstep(t)
+    t = min(1.0, (r - ramp_hi) / max(1e-6, 1.0 - ramp_hi))
+    return SUBJECT_SHOT_MAX_FLOOR + (SUBJECT_SHOT_HARD_FLOOR - SUBJECT_SHOT_MAX_FLOOR) * _smoothstep(t)
 
 
-def _undersize_area_part(ratio: float) -> float:
-    """主体**太小**时的面积项 (0 ~ 1)。
-
-    ⚠️ 2026-12-05 改: 原来是 `ratio / MIN × 0.5` —— 在 `ratio == MIN`
-    那里也有个**断崖** (刚过线 → 1.000 一下掉到 0.483)。现在跟上限那边
-    **对称**地改成平滑过渡:
-
-    · `MIN / 1.5` ~ `MIN` 这一段: 用 smoothstep 从旧曲线的值平滑地升到
-      **1.0**
-    · `MIN / 1.5` 之下: **就是旧公式**, 一个字没改
-    """
-    tail = max(0.0, ratio / SUBJECT_MIN_AREA_RATIO) * 0.5
-    ramp_start = SUBJECT_MIN_AREA_RATIO / SUBJECT_UNDERSIZE_RAMP
-    if ratio <= ramp_start:
-        return tail
-    t = (ratio - ramp_start) / (SUBJECT_MIN_AREA_RATIO - ramp_start)
-    return tail + (1.0 - tail) * _smoothstep(t)
-
-
-def subject_score(face: Face | None, frame_w: int, frame_h: int,
-                  n_faces: int) -> float:
+def subject_score(face: Face | None, frame_h: int, n_faces: int) -> float:
     """主体性分 (0~1)。
 
     - 没人脸 → 0
-    - 面积占比在合理区间 → 满分, 超出就打折 (两头都是**平滑**过渡)
+    - **景别** (脸高占画面高) 在甜区 → 满分, 超出就打折 (两头都是**平滑**过渡)
     - 1~2 张脸最佳 (用户要「一个或者两个」)
+
+    ⚠️ **2026-12-05 改判据**: 原来是「脸框**面积**占比」, 而脸框面积在
+    横屏下最多只占画面 42% → 上限够不到、下限把全身打死。现在判**景别**。
+    ⚠️ **签名变了**: 去掉了 `frame_w` (面积占比不再需要它)。
     """
-    if face is None or frame_w <= 0 or frame_h <= 0:
+    if face is None or frame_h <= 0:
         return 0.0
-    ratio = face.area / float(frame_w * frame_h)
-    if ratio < SUBJECT_MIN_AREA_RATIO:
-        area_part = _undersize_area_part(ratio)
-    elif ratio > SUBJECT_MAX_AREA_RATIO:
-        area_part = _oversize_area_part(ratio)
-    else:
-        area_part = 1.0
+    shot = shot_score(face.h / float(frame_h))
     if n_faces <= 0:
         count_part = 0.0
     elif n_faces <= 2:
         count_part = 1.0
     else:
         count_part = max(0.0, 1.0 - (n_faces - 2) * 0.25)
-    return area_part * 0.7 + count_part * 0.3
+    return shot * 0.7 + count_part * 0.3
 
 
 def frame_score(fs: FrameScore, frame_w: int, frame_h: int,
-                portrait: bool = False, duration_weight: float = 1.0) -> float:
-    """给一帧打总分 (0~1)。
+                portrait: bool = False, duration_norm: float = 0.0) -> float:
+    """给一帧打总分。
 
-    权重: 主体性 0.30 / 清晰度 0.20 / 构图 0.15 / 亮度 0.15 /
-    对比度 0.10 / 干净度 0.10
+    权重见 `SCORE_WEIGHTS` (主体性 0.30 / 清晰度 0.20 / 构图 0.15 /
+    亮度 0.10 / 对比度 0.05 / 干净度 0.20)。
 
-    `duration_weight` 是「这个主体出现得有多久」的加成 (1.0 = 不加权)。
+    ⚠️ **上限不截断** (2026-12-05) —— 原来最后 `min(1.0, …)`, 而加权和的
+    理论上限**正好是 1.00** → 「时长加成」和「字幕扣分」**双双被吃掉**
+    (加成只在质量分 < 0.667 时有效; 满分帧上字幕扣分被压成 0)。
+    现在只截**下限** (分数不会小于 0), 上限留给加成。
+
+    ⚠️ `duration_norm` 是 0~1 的**归一化**时长 (旧参数 `duration_weight`
+    是 1.0~1.5 的乘数) —— 参数**改名**, 含义不同, 旧调用必须改。
     """
     if fs.subject is None:
         return 0.0
     cx_ratio = fs.subject.cx / frame_w if frame_w else 0.5
     cy_ratio = fs.subject.cy / frame_h if frame_h else 0.5
-    sub = subject_score(fs.subject, frame_w, frame_h, fs.n_faces)
+    sub = subject_score(fs.subject, frame_h, fs.n_faces)
     comp = composition_score(cx_ratio, cy_ratio, portrait)
     sharp = sharpness_score(fs.sharpness)
     bright = brightness_score(fs.brightness)
     contr = contrast_score(fs.contrast)
     clean = clutter_score(fs.clutter)
 
-    total = (0.30 * sub + 0.20 * sharp + 0.15 * comp +
-             0.15 * bright + 0.10 * contr + 0.10 * clean)
+    total = (SCORE_WEIGHTS['subject'] * sub
+             + SCORE_WEIGHTS['sharpness'] * sharp
+             + SCORE_WEIGHTS['composition'] * comp
+             + SCORE_WEIGHTS['brightness'] * bright
+             + SCORE_WEIGHTS['contrast'] * contr
+             + SCORE_WEIGHTS['cleanliness'] * clean)
     # ⚠️ **有字幕 → 扣分** (2026-12-05): 海报上带字幕很难看。
-    # 用**加性**扣分, 不用乘法 —— 乘法的效果会被末尾的 clamp 吃掉
-    # (跟「时长加成」一个毛病: 好的帧都顶到 1.0, 乘什么都还是 1.0)。
+    # 用**加性**扣分, 不用乘法 —— 乘法的效果会被上限截断吃掉。
     total -= SUBTITLE_PENALTY * (fs.subtitle or 0.0)
-    # 出现时间越久 → 越可能是「主要人物」→ 加成 (最多 +50%)
-    total *= duration_weight
-    return max(0.0, min(1.0, total))
+    # 出现时间越久 → 越可能是「主要人物」→ **加性**加成 (最多 +0.12)
+    total += DURATION_BONUS * max(0.0, min(1.0, duration_norm))
+    # 转场/运镜 → 软惩罚 (原来是把帧**直接丢掉**, 见 `TRANSITION_PENALTY`)
+    total -= TRANSITION_PENALTY * max(0.0, 1.0 - (fs.scene_corr or 1.0))
+    return max(0.0, total)
 
 
 def should_merge_tracks(a: Track, b: Track, frame_w: int,
@@ -599,15 +721,19 @@ def _track_seconds(track: Track) -> float:
     return typical * (len(track.frames) - 1)
 
 
-def duration_weights(frames: list[FrameScore],
-                     tracks: list[Track]) -> dict[int, float]:
-    """每一帧 → 「它那个人出现得有多久」的加成 (1.0 ~ 1.5)。 (2026-12-05)
+def duration_norm(frames: list[FrameScore],
+                  tracks: list[Track]) -> dict[int, float]:
+    """每一帧 → 「它那个人出现得有多久」的**归一化**时长 (0.0 ~ 1.0)。
+
+    ⚠️ **2026-12-05 改名 + 改语义**: 以前叫 `duration_weights`, 返回
+    1.0~1.5 的**乘数**。那个乘数会被 `frame_score` 末尾的 `min(1.0, …)`
+    吃掉 —— 加权和对的理论上限正好是 1.00 → **加成只在质量分 < 0.667 时
+    才有效** (质量越好加成越没用)。现在返回 0~1, 由 `frame_score` 当
+    **加项**用 (`DURATION_BONUS`)。
 
     帧属于哪条轨迹: **精确**映射 (轨迹就是用这些帧建的) —— 找不到就退
     化成「时间最近的那条」。两种算法结果一致 (一条轨迹里的那个时间戳
     离它自己最近, 距离 0)。
-
-    加成 = 1.0 + 0.5 × (这条轨迹的时长 / 最长轨迹的时长)。
     """
     if not tracks:
         return {}
@@ -624,10 +750,10 @@ def duration_weights(frames: list[FrameScore],
         if tid is None:
             tid = _nearest_track_id(fs, tracks)
         if tid is not None and max_seconds > 0:
-            out[fs.index] = 1.0 + 0.5 * (
-                track_seconds.get(tid, 0.0) / max_seconds)
+            out[fs.index] = max(0.0, min(
+                1.0, track_seconds.get(tid, 0.0) / max_seconds))
         else:
-            out[fs.index] = 1.0
+            out[fs.index] = 0.0
     return out
 
 
@@ -660,7 +786,8 @@ def metric_center(face: Face, frame_w: int) -> tuple[float, float]:
     return face.cx * sx, face.cy * sx
 
 
-def frames_similar(a: FrameScore, b: FrameScore) -> bool:
+def frames_similar(a: FrameScore, b: FrameScore,
+                    min_interval: float = DEDUP_MIN_INTERVAL) -> bool:
     """两帧是不是「几乎一样」 (用来去重)。
 
     用主体框的位置 + 面积 + 时间戳来判 —— 比像素哈希便宜得多,
@@ -671,10 +798,18 @@ def frames_similar(a: FrameScore, b: FrameScore) -> bool:
     以前是直接比**原始像素**的 40px → 同一个阈值在 720p / 1080p / 4K 下
     含义完全不同 (见 `DEDUP_METRIC_PX` 的注释) → 「最多 N 张」在 4K 下
     容易凑满、720p 下不容易。
+
+    ⚠️ **2026-12-05: 删掉了旧的「时间差 < 0.5 秒」分支** —— 采样间隔恒为
+    `1 / 采样率`, 在 ≤2 帧/秒 下那个分支**永远不触发** (死代码)。
+    现在用 `DEDUP_MIN_INTERVAL` (3 秒) 当**真正的**最小间隔。
+
+    ⚠️ **跨镜头时不要用这条** —— 不同镜头里同样居中的脸是**不同的画面**,
+    几何判据会把好画面白白扔掉 (实测: 8 个候选里 6 个是同一张脸的不同
+    镜头)。跨镜头只查时间间隔。
     """
     if a.subject is None or b.subject is None:
         return False
-    if abs(a.timestamp - b.timestamp) < 0.5:
+    if abs(a.timestamp - b.timestamp) < min_interval:
         return True
     ax, ay = metric_center(a.subject, a.frame_w)
     bx, by = metric_center(b.subject, b.frame_w)
@@ -686,6 +821,19 @@ def frames_similar(a: FrameScore, b: FrameScore) -> bool:
     return ratio <= 1.35
 
 
+def _too_close(a: FrameScore, b: FrameScore,
+               min_interval: float = DEDUP_MIN_INTERVAL) -> bool:
+    """两帧是不是「太像了, 不该同时出」。
+
+    ⚠️ **跨镜头时只用时间间隔** —— 不同镜头里同样居中的脸是**不同的画面**,
+    几何判据 (主体位移 + 面积比) 会把好画面白白扔掉 (实测: 8 个候选里
+    6 个是同一张脸的不同镜头)。几何判据只在**同一镜头内**用。
+    """
+    if a.shot_id == b.shot_id:
+        return frames_similar(a, b, min_interval)
+    return abs(a.timestamp - b.timestamp) < min_interval
+
+
 def select_best(scored: list[FrameScore], limit: int = 3,
                 track_of: dict[int, int] | None = None,
                 track_seconds: dict[int, float] | None = None,
@@ -695,6 +843,9 @@ def select_best(scored: list[FrameScore], limit: int = 3,
     ⚠️ `track_of` / `track_seconds` / `max_seconds` 这三个参数**没有用到**
     (时长加权早在 `analyze_video` 里就做完了, 分数已经是加权后的) ——
     留着是为了不打破调用方, 别照着它们的说明理解这个函数。
+
+    ⚠️ **镜头多样性已经在候选池那一层做掉了** (`diversify_by_shot`) ——
+    这里只做「时间间隔 + 主体位置」的几何去重, 而且**跨镜头只查时间间隔**。
     """
     if limit <= 0 or not scored:
         return []
@@ -706,7 +857,7 @@ def select_best(scored: list[FrameScore], limit: int = 3,
     for cand in ordered:
         if len(chosen) >= limit:
             break
-        if any(frames_similar(cand, c) for c in chosen):
+        if any(_too_close(cand, c) for c in chosen):
             continue
         chosen.append(cand)
     chosen.sort(key=lambda s: s.timestamp)
@@ -916,11 +1067,25 @@ def exclude_subtitle_frames(frames: list[FrameScore],
                             ) -> list[FrameScore]:
     """踢掉「字幕分」超线的帧 (2026-12-05)。
 
-    ⚠️ **全被踢光就退回全部** —— 绝不能因为「每帧都有字幕」就一颗都不剩
-    (那样会弹出「没有找到合适的人物画面」, 比出带字幕的海报更糟)。
+    ⚠️ **兜底改成「最不坏」** (2026-12-05): 以前是「全被踢光就退回全部」
+    —— 那会**输出带字幕的海报**, 而「无字幕」是用户的硬需求。现在退回
+    **字幕分最低的一批** (最低分 + `SUBTITLE_FALLBACK_MARGIN` 以内),
+    并给它们打上 `subtitle_suspect` 标记 → 界面上标注「可能含字幕」。
+
+    ⚠️ 实测 (真实剧集): 「排除字幕」会把候选池从 41/44/25 帧砍到 8/8/8 ——
+    兜底很常用, 所以标注很重要。
     """
     kept = [f for f in frames if f.subtitle <= limit]
-    return kept if kept else list(frames)
+    if kept:
+        return kept
+    if not frames:
+        return []
+    best = min(f.subtitle for f in frames)
+    fallback = [f for f in frames
+                if f.subtitle <= best + SUBTITLE_FALLBACK_MARGIN]
+    for f in fallback:
+        f.subtitle_suspect = True
+    return fallback
 
 
 def eye_openness(cv2, bgr, face: Face,
@@ -995,14 +1160,98 @@ def face_eyes_closed(cv2, bgr, face: Face) -> bool:
 
 
 def frame_eyes_closed(cv2, bgr, faces: list[Face]) -> bool:
-    """画面里的人**全都**闭着眼吗 (用户的要求)。
+    """画面里的人**全都**闭着眼吗 (2026-12-05 起**不再使用**)。
 
-    只要有一张脸没闭 → 就不算 (有人睁着眼看着, 海报就是活的)。
-    ⚠️ 判不出来的脸 (侧脸/太小) 也算「没闭」→ 保守, 不拒。
+    ⚠️ **2026-12-05 改判主体脸**: 这条规则是 `all(...)` → 「主角闭眼 + 路人
+    睁眼」的帧会被**放行**。现在改判**主体那张脸** (`subject_eyes_closed`)。
+    函数保留 (外部可能还在用), 但流水线里已经不用了。
     """
     if not faces:
         return False
     return all(face_eyes_closed(cv2, bgr, f) for f in faces)
+
+
+def subject_eyes_closed(cv2, bgr, face: Face) -> bool:
+    """**主体这张脸**是不是闭着眼 (两只都闭) —— 2026-12-05。
+
+    ⚠️ **从「画面里所有人脸都闭」改成「主体那张脸闭」**:
+    主体已经是 `max(faces, key=area)` (面积最大的那张脸) —— 闭着眼的
+    **主角**不该出现在海报上, 旁边有路人睁着眼不算理由。
+    """
+    r = face.right_eye
+    l = face.left_eye
+    if r is None or l is None:
+        return False
+    ro = eye_openness(cv2, bgr, face, r)
+    lo = eye_openness(cv2, bgr, face, l)
+    if ro is None or lo is None:
+        return False
+    return ro < EYE_CLOSED_THRESHOLD and lo < EYE_CLOSED_THRESHOLD
+
+
+def measure_eye_openness(cv2, bgr, face: Face) -> float | None:
+    """主体两只眼睛里**更闭的那只**的睁度 (0~1)。判不出来 → `None`。
+
+    取 min 是因为「两只都闭才算闭」这条规则 ⟺ `min < 阈值`。
+    """
+    r = face.right_eye
+    l = face.left_eye
+    if r is None or l is None:
+        return None
+    ro = eye_openness(cv2, bgr, face, r)
+    lo = eye_openness(cv2, bgr, face, l)
+    if ro is None or lo is None:
+        return None
+    return min(ro, lo)
+
+
+def apply_eye_normalization(frames: list[FrameScore],
+                            tracks: list[Track]) -> None:
+    """按「此人自己的睁度 90 分位」归一化, 就地写 `frames[i].eyes_closed`。
+
+    判定: `睁度 < min(EYE_CLOSED_THRESHOLD, EYE_RELATIVE_RATIO × 该人 p90)`
+
+    ⚠️ **为什么要归一化**: 天生小眼睛/半闭眼的人, 绝对睁度可能只有 0.02
+    → 固定阈值 0.04 会天天误拒他们。用「他自己睁得最大的那会儿」当参照
+    才公平 —— **取两个门槛的较小值**: 小眼睛的人门槛更低 (不会被误拒),
+    眼睛大的人门槛更严 (比通用下限还严)。
+
+    ⚠️ **样本 < 10 帧的轨迹只绝对阈值** —— p90 在几个样本上不可靠。
+    """
+    import numpy as np  # noqa: PLC0415 (惰性: 没装 OpenCV 也能 import 本模块)
+
+    owner: dict[int, int] = {}
+    for t in tracks:
+        for idx in t.frames:
+            owner[idx] = t.track_id
+
+    per_track: dict[int, list[float]] = {}
+    for fs in frames:
+        if fs.eye_openness is None:
+            continue
+        tid = owner.get(fs.index)
+        if tid is not None:
+            per_track.setdefault(tid, []).append(fs.eye_openness)
+
+    refs: dict[int, float] = {}
+    for tid, vals in per_track.items():
+        if len(vals) >= 10:
+            refs[tid] = float(np.percentile(np.array(vals), 90))
+
+    for fs in frames:
+        if fs.eye_openness is None:
+            fs.eyes_closed = False
+            continue
+        limit = EYE_CLOSED_THRESHOLD
+        ref = refs.get(owner.get(fs.index, -1))
+        if ref is not None:
+            # ⚠️ **取两者的较小值** —— 「闭眼」= 低于通用下限 **且** 明显
+            #    比这个人自己的常态更闭:
+            #    · 天生小眼睛的人 (p90 只有 0.03) → 门槛 0.0105 → 不会被
+            #      天天误拒 (这正是要解决的事)
+            #    · 眼睛大的人 (p90 0.09) → 门槛 0.0315 → 比通用下限更严
+            limit = min(limit, EYE_RELATIVE_RATIO * ref)
+        fs.eyes_closed = fs.eye_openness < limit
 
 
 def exclude_closed_eye_frames(frames: list[FrameScore]
@@ -1282,7 +1531,9 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
                 fs.subject = max(faces, key=lambda f: f.area)
                 # ⚠️ **闭眼检测要在原图上做** (2026-12-05): 检测是在 320
                 # 长边的缩略图上跑的, 缩略图里的眼睛只有几个像素, 量不出来。
-                fs.eyes_closed = frame_eyes_closed(cv2, frame, faces)
+                # 这里只量**睁度**, 「算不算闭眼」等轨迹建好之后再定
+                # (`apply_eye_normalization` —— 要用「此人自己的 p90」)。
+                fs.eye_openness = measure_eye_openness(cv2, frame, fs.subject)
                 fs.score = frame_score(fs, frame_w, frame_h, portrait=portrait)
             scored.append(fs)
             if fs.subject is not None:
@@ -1292,25 +1543,35 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
         # 取消/异常 → 显式关掉生成器 → 管道关闭, ffmpeg 收到 EPIPE 走人
         frames_iter.close()
 
-    # 只保留「不是转场」的帧
-    usable = [s for s in scored if s.subject is not None
-              and not is_scene_cut(s.scene_corr)]
+    # ⚠️ **镜头分组要在「全部采样帧」上做** (2026-12-05) —— 不是在候选池上。
+    #    候选是稀疏的 (散布在时间轴上), 中间那些「切换点」根本不在池子里 →
+    #    整段被算成 1 个镜头 → 「一个镜头最多一张」把候选压到只剩 1 张。
+    build_shots(scored)
+
+    # ⚠️ **不再淘汰转场帧** (2026-12-05): 原来 `is_scene_cut` 把「每个镜头的
+    #    第一帧」直接丢掉 —— 1 fps 抽样时那恰恰是好画面。转场现在只**扣分**
+    #    (`TRANSITION_PENALTY`)。
+    usable = [s for s in scored if s.subject is not None]
 
     # 轨迹建在**全部**有脸的帧上 (不是只有 top 50) —— 「出现最久」才是真的
     tracks = build_tracks(usable, frame_w, raw_by_index, sample_fps)
 
     # 时长加成 → 按**最终分**取 top N 候选
-    weights = duration_weights(usable, tracks)
+    norms = duration_norm(usable, tracks)
     for s in usable:
         s.score = frame_score(s, frame_w, frame_h, portrait=portrait,
-                              duration_weight=weights.get(s.index, 1.0))
+                              duration_norm=norms.get(s.index, 0.0))
+
+    # ⚠️ **闭眼的判定要等轨迹建好** (2026-12-05): 要用「此人自己的睁度
+    #    90 分位」做归一化, 否则天生小眼睛的人会被天天误拒。
+    apply_eye_normalization(usable, tracks)
 
     # ⚠️ **排除在「轨迹 + 时长加成」之后做** (2026-12-05): 这样
     #    「谁出现得最久」的统计**不受影响** —— 被排除的帧照样参与轨迹和
     #    加成, 只是不进最后的候选池。
     #    · 字幕: 扣分那一步 (`frame_score` 里的 SUBTITLE_PENALTY) 一直都在,
     #      这里只是把「明显有字幕」的先踢掉 (界面上的「排除字幕」开关)
-    #    · 闭眼: 画面里的人**全都**闭着眼 → 不合格 (界面上的「排除闭眼」)
+    #    · 闭眼: **主体那张脸**闭着眼 → 不合格 (界面上的「排除闭眼」)
     #    两者都有兜底: 全被踢光就退回全部 (不能一颗都不剩)
     pool = usable
     if exclude_subtitles:
@@ -1318,6 +1579,10 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
     if exclude_closed_eyes:
         pool = exclude_closed_eye_frames(pool)
 
+    # ⚠️ **多样性在候选池这一层就做** (2026-12-05): 一个镜头只留**最好的一帧**。
+    #    放到 `select_best` 里做的话, top-50 会全被同一个场景占满 (剧集里
+    #    一个长对话场景就是几十帧) → 「一个镜头最多一张」把结果压到只剩 1 张。
+    pool = diversify_by_shot(pool)
     candidates = sorted(pool, key=lambda s: s.score, reverse=True)[:max_candidates]
     candidates.sort(key=lambda s: s.index)
 
@@ -1368,7 +1633,7 @@ def extract_frame_at(video_path: str, seconds: float, output_path: str) -> bool:
 
 
 def poster_filename(base_name: str, index: int) -> str:
-    """海报文件名: `{视频名}_best1.jpg`
+    """海报文件名: `{视频名}_p1.jpg`
 
     ⚠️ **名字要洗过** (2026-12-05): 标题来自 ffprobe 的元数据, 是自由
     文本 —— `AC/DC` 会让输出路径多出一层目录 (写不进去), `12:34` 在
@@ -1376,9 +1641,12 @@ def poster_filename(base_name: str, index: int) -> str:
 
     ⚠️ **扩展名是 `.jpg`** (2026-12-05 用户要求): 海报最终出图用 JPEG,
     不是 PNG —— 同样的画面 PNG 大好几倍, 而海报是给人看/给人用的。
+
+    ⚠️ **`_best` → `_p`** (2026-12-05): 它是「第 N 张」, 不是「最佳」——
+    叫 `_best` 容易让人以为每张都是最优的那张。
     """
     from video_core import safe_base_name  # noqa: PLC0415 (惰性: 免得循环导入)
-    return f'{safe_base_name(base_name)}_best{index}.jpg'
+    return f'{safe_base_name(base_name)}_p{index}.jpg'
 
 
 def poster_dest_for(parent: str) -> str:

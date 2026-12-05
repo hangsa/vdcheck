@@ -134,15 +134,50 @@ check('没关键点 → 判不出来 → 不算闭眼',
 # ---------------------------------------------------------------------------
 section('4. 一帧: 所有人都闭才算')
 # ---------------------------------------------------------------------------
-check('只有一张脸且闭着 → 整帧算闭眼',
-      vp.frame_eyes_closed(cv2, img_closed, [make_face()]))
-check('只有一张脸且睁着 → 整帧不算闭眼',
-      not vp.frame_eyes_closed(cv2, img_open, [make_face()]))
-check('两张都闭 → 整帧算闭眼',
+# ⚠️ **2026-12-05 改判主体脸**: 原来是 `all(faces)` —— 「主角闭眼 + 路人
+#    睁眼」的帧会被放行。现在判**主体那张脸** (面积最大的那张)。
+check('主体闭着眼 → 算闭眼',
+      vp.subject_eyes_closed(cv2, img_closed, make_face()))
+check('主体睁着眼 → 不算闭眼',
+      not vp.subject_eyes_closed(cv2, img_open, make_face()))
+# ★ 主角闭眼 + 路人睁眼 → **算闭眼** (旧规则会放行!)
+def _two_faces():
+    """一大一小两张脸: 大脸**闭眼** (主角), 小脸**睁眼** (路人)。"""
+    img = np.full((540, 960, 3), 120, np.uint8)
+    cv2.ellipse(img, (BOX[0] + BOX[2] // 2, BOX[1] + BOX[3] // 2),
+                (BOX[2] // 2, BOX[3] // 2), 0, 0, 360, SKIN, -1)
+    for (ex, ey) in (R_EYE, L_EYE):        # 主角: 闭眼 (横的细线)
+        ex, ey = int(ex), int(ey)
+        cv2.rectangle(img, (ex - 15, ey - 1), (ex + 15, ey + 1), (40, 40, 40), -1)
+    # 路人: 小脸, 睁眼 (竖着的块)
+    lb = (60, 320, 100, 100)
+    cv2.ellipse(img, (lb[0] + lb[2] // 2, lb[1] + lb[3] // 2),
+                (lb[2] // 2, lb[3] // 2), 0, 0, 360, SKIN, -1)
+    le = (lb[0] + 38, lb[1] + 42)
+    cv2.rectangle(img, (le[0] - 5, le[1] - 5), (le[0] + 5, le[1] + 5), (40, 40, 40), -1)
+    return img, lb, le
+
+
+_two_img, _lb, _le = _two_faces()
+_subject_closed = vp.Face(x=BOX[0], y=BOX[1], w=BOX[2], h=BOX[3], score=0.9,
+                          landmarks=(R_EYE, L_EYE, (BOX[0] + 100, BOX[1] + 130),
+                                     (BOX[0] + 60, BOX[1] + 170),
+                                     (BOX[0] + 140, BOX[1] + 170)))
+_passby_open = vp.Face(x=_lb[0], y=_lb[1], w=_lb[2], h=_lb[3], score=0.7,
+                        landmarks=(_le, (_le[0] + 28, _le[1]), (_le[0] + 14, _le[1] + 22),
+                                   (_le[0] - 10, _le[1] + 34),
+                                   (_le[0] + 36, _le[1] + 34)))
+check('★ 主角闭眼 + 路人睁眼 → 算闭眼 (旧规则会放行)',
+      vp.subject_eyes_closed(cv2, _two_img, _subject_closed))
+check('(旧规则: 同一帧里有人睁着眼 → 放行 —— 这就是漏网的原因)',
+      not vp.frame_eyes_closed(cv2, _two_img, [_subject_closed, _passby_open]))
+check('★ 路人的脸**读得出**睁度 (不是 None)',
+      vp.eye_openness(cv2, _two_img, _passby_open, _passby_open.right_eye) is not None)
+# 旧的 `frame_eyes_closed` 保留 (外部可能还在用), 但流水线里已经不用了
+check('(旧函数仍在) 两张都闭 → 算闭眼',
       vp.frame_eyes_closed(cv2, img_closed, [make_face(), make_face()]))
-_open_and_closed = [make_face(), make_face()]
-check('★ 只要有一张脸睁着 → 整帧不算闭眼',
-      not vp.frame_eyes_closed(cv2, _mixed, _open_and_closed))
+check('(旧函数仍在) 只要有一张脸睁着 → 不算闭眼',
+      not vp.frame_eyes_closed(cv2, _mixed, [make_face(), make_face()]))
 check('没人脸 → 不算闭眼', not vp.frame_eyes_closed(cv2, img_closed, []))
 
 # ---------------------------------------------------------------------------

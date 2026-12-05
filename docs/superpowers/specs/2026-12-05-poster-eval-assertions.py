@@ -49,7 +49,7 @@ SUBTITLE_LIMIT = 0.50
 BLUR_LAPLACIAN = 100.0
 
 #: 景别的分档 (脸高占画面高)
-SHOT_CLOSEUP = 0.28
+SHOT_CLOSEUP = 0.36
 SHOT_WIDE = 0.08
 
 
@@ -97,25 +97,9 @@ def select_output(video_poster, path: str, limit: int = 3,
     cands, tracks, w, h = video_poster.analyze_video(
         path, sample_fps=1.0, duration_seconds=dur or None,
         max_candidates=50, **kwargs)
-
-    # 时长加权 (名字在 Phase 1 会改: duration_weights → duration_norm)
-    if hasattr(video_poster, 'duration_norm'):
-        weights = video_poster.duration_norm(cands, tracks)
-    else:
-        weights = video_poster.duration_weights(cands, tracks)
-    # 加权可能是 1.0~1.5 (旧) 或 0~1 (新) → 归一化到 0~1
-    norm = {}
-    for k, v in weights.items():
-        norm[k] = (v - 1.0) / 0.5 if v >= 1.0 else v
-
-    rescored = []
-    for fs in cands:
-        kw = {'duration_norm': norm.get(fs.index, 0.0)} \
-            if 'duration_norm' in video_poster.frame_score.__code__.co_varnames \
-            else {'duration_weight': weights.get(fs.index, 1.0)}
-        fs.score = video_poster.frame_score(fs, w, h, portrait=(h > w), **kw)
-        rescored.append(fs)
-    return video_poster.select_best(rescored, limit=limit)
+    # ⚠️ **不再重算分数** (2026-12-05): `analyze_video` 里已经带「出现时长」
+    #    的加成分算过了, 这里再算一遍结果完全相同。
+    return video_poster.select_best(cands, limit=limit)
 
 
 def measure_frame(video_poster, path: str, timestamp: float) -> dict:
@@ -149,6 +133,8 @@ def measure_frame(video_poster, path: str, timestamp: float) -> dict:
         else:
             eyes_closed = video_poster.frame_eyes_closed(cv2, frame, faces)
         out['eyes_closed'] = eyes_closed
+        out['cleanliness'] = video_poster.clutter_score(
+            float(video_poster.frame_metrics(cv2, frame, faces)[3]))
     else:
         out['face_h_ratio'] = 0.0
         out['shot'] = '无脸'
@@ -252,6 +238,8 @@ def main() -> int:
     for f in frames:
         shots[f.get('shot', '?')] = shots.get(f.get('shot', '?'), 0) + 1
     tie = sum(1 for c in all_rows for f in c['frames'] if f.get('score', 0) >= 0.999)
+    cleans = [f.get('cleanliness', 0.0) for f in frames]
+    n_dirty = sum(1 for c in cleans if c < 0.3)
 
     # 人工指标
     hit = tot = 0
@@ -285,6 +273,9 @@ def main() -> int:
     print(f'闭眼比例     {n_closed}/{n} = {pct(n_closed, n):.0f}%')
     print(f'糊帧比例     {n_blur}/{n} = {pct(n_blur, n):.0f}%   (Laplacian < {BLUR_LAPLACIAN})')
     print(f'分数打满     {tie}/{n} = {pct(tie, n):.0f}%   ← clamp 吃掉了排序')
+    if cleans:
+        print('干净分       ' + ' '.join('%.2f' % c for c in sorted(cleans))
+              + f'   (低于 0.3 = 背景很乱: {n_dirty}/{n})')
     print(f'景别分布     ' + '  '.join(f'{k} {v}' for k, v in sorted(shots.items())))
     if tot:
         print(f'Top-N 命中率 {hit}/{tot} = {pct(hit, tot):.0f}%   (人工标注)')

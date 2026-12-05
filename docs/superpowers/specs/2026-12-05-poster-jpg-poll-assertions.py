@@ -67,12 +67,12 @@ def make_info(name, full_path):
 section('1. 文件名是 .jpg')
 # ---------------------------------------------------------------------------
 check('poster_filename → .jpg',
-      vp.poster_filename('我的视频', 1) == '我的视频_best1.jpg',
+      vp.poster_filename('我的视频', 1) == '我的视频_p1.jpg',
       f"got={vp.poster_filename('我的视频', 1)!r}")
-check('第 2 张也是 .jpg', vp.poster_filename('x', 2) == 'x_best2.jpg',
+check('第 2 张也是 .jpg', vp.poster_filename('x', 2) == 'x_p2.jpg',
       f"got={vp.poster_filename('x', 2)!r}")
 check('清洗照旧 (斜杠 → 下划线)',
-      vp.poster_filename('AC/DC', 1) == 'AC_DC_best1.jpg',
+      vp.poster_filename('AC/DC', 1) == 'AC_DC_p1.jpg',
       f"got={vp.poster_filename('AC/DC', 1)!r}")
 
 # ---------------------------------------------------------------------------
@@ -125,7 +125,7 @@ def make_video(path, w, h, fps, seconds, face_at):
 
 
 VID = make_video(os.path.join(_tmp, 'face.mp4'), 1280, 720, 24, 6, (640, 180))
-jpg_path = os.path.join(_tmp, 'p_best1.jpg')
+jpg_path = os.path.join(_tmp, 'p_p1.jpg')
 ok = vp.extract_frame_at(VID, 1.0, jpg_path)
 check('extract_frame_at 写出了文件', ok and os.path.exists(jpg_path))
 with open(jpg_path, 'rb') as fh:

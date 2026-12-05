@@ -120,12 +120,12 @@ check('竖屏视频: 宽 < 高', wp < hp, f'got={wp}x{hp}')
 check('竖屏视频: 检出了人脸', len(cands_p) > 0, f'got={len(cands_p)}')
 
 if cands_p:
-    weights = vp.duration_weights(cands_p, tracks_p)
+    weights = vp.duration_norm(cands_p, tracks_p)
     same_portrait = True
     comp_differs = False
     for c in cands_p:
-        w8 = weights.get(c.index, 1.0)
-        p_true = vp.frame_score(c, wp, hp, portrait=True, duration_weight=w8)
+        w8 = weights.get(c.index, 0.0)
+        p_true = vp.frame_score(c, wp, hp, portrait=True, duration_norm=w8)
         if abs(c.score - p_true) > 1e-9:
             same_portrait = False
         # 直接比**构图项** —— 总分可能被 clamp 到 1.0 掩盖掉这点差别

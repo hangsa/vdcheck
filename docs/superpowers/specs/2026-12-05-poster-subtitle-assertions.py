@@ -58,7 +58,7 @@ section('1. 常量')
 # ---------------------------------------------------------------------------
 check('排除门槛 = 0.50', vp.SUBTITLE_EXCLUDE_LIMIT == 0.50,
       f'got={vp.SUBTITLE_EXCLUDE_LIMIT}')
-check('扣分 = 0.30', vp.SUBTITLE_PENALTY == 0.30,
+check('扣分 = 0.35 (2026-12-05 改)', vp.SUBTITLE_PENALTY == 0.35,
       f'got={vp.SUBTITLE_PENALTY}')
 check('看两条带 (底部 + 顶部)', len(vp.SUBTITLE_BANDS) == 2,
       f'got={vp.SUBTITLE_BANDS}')
@@ -154,11 +154,27 @@ frames = [mk(0, 0.0), mk(1, 0.1), mk(2, 0.9), mk(3, 0.8)]
 kept = vp.exclude_subtitle_frames(frames)
 check('超线的被踢掉', [f.index for f in kept] == [0, 1],
       f'got={[f.index for f in kept]}')
-check('★ 全被踢光 → **退回全部** (不能一颗都不剩)',
-      len(vp.exclude_subtitle_frames([mk(0, 0.9), mk(1, 0.95)])) == 2,
-      f"got={len(vp.exclude_subtitle_frames([mk(0, 0.9), mk(1, 0.95)]))}")
-check('没有超线的 → 原样返回',
-      len(vp.exclude_subtitle_frames([mk(0, 0.0), mk(1, 0.2)])) == 2)
+# ⚠️ **2026-12-05 兜底改成「最不坏」**: 以前是「全被踢光就退回全部」——
+#    那会**输出带字幕的海报**, 而「无字幕」是硬需求。现在退回**字幕分最低的
+#    一批**, 并打上 `subtitle_suspect` 标记 (界面标注「可能含字幕」)。
+_all = vp.exclude_subtitle_frames([mk(0, 0.9), mk(1, 0.95)])
+check('★ 全被踢光 → 退回**最不坏的一批** (字幕分最低的)',
+      [f.index for f in _all] == [0, 1] and
+      all(f.subtitle_suspect for f in _all),
+      f'got={[f.index for f in _all]} suspect='
+      f'{[f.subtitle_suspect for f in _all]}')
+_far = vp.exclude_subtitle_frames([mk(0, 0.95), mk(1, 0.60)])
+check('★ 全被踢光 → 只留字幕分最低的那批 (不是全部)',
+      [f.index for f in _far] == [1],
+      f'got={[f.index for f in _far]}')
+check('★ 兜底出来的帧都带 suspect 标记',
+      all(f.subtitle_suspect for f in _far))
+check('没有超线的 → 原样返回, **不带** suspect 标记',
+      len(vp.exclude_subtitle_frames([mk(0, 0.0), mk(1, 0.2)])) == 2
+      and not any(f.subtitle_suspect
+                  for f in vp.exclude_subtitle_frames([mk(0, 0.0), mk(1, 0.2)])))
+check('兜底余量 = 0.15', vp.SUBTITLE_FALLBACK_MARGIN == 0.15,
+      f'got={vp.SUBTITLE_FALLBACK_MARGIN}')
 
 # ---------------------------------------------------------------------------
 section('5. 界面: 「排除字幕」开关')
