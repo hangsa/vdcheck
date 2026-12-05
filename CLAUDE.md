@@ -415,6 +415,52 @@ video, **original resolution**.
   画面」 (no usable frame) vs 「原图写不出来 (检查输出目录)」 (a frame was
   picked but the PNG could not be written).
 
+**人物海报：已知的取舍** (2026-12-05) — these are **deliberate choices, not
+bugs**. Each one records *why* it is the way it is and *what changing it
+would cost* — so the next person does not "fix" it by accident. The
+user-visible side of the same list is in `docs/产品文档.md` §3.5.1
+「已知限制」.
+
+1. **YuNet sees a 320-long-edge thumbnail** (`YUNET_INPUT_SIZE`) — a face
+   in 4K has to survive the downscale, so a 100 px face becomes 8 px and is
+   **not detected**. Why 320: measured **356 fps** at that size, and it is
+   accurate enough for normal footage. Cost of raising it to 640: **4× the
+   pixels → roughly 4× the inference time** (the whole per-frame budget is
+   ~3 ms at 320).
+2. **The subject is the biggest face** (`max(faces, key=area)`) — picking
+   "the main character" properly needs **identity** (a re-ID embedding plus
+   clustering), which is another order of magnitude of engineering (another
+   model, a vector store). The current rule approximates saliency with
+   area. It also means **group scenes are not selected** (the 主体性 score
+   penalises more than two faces).
+3. **Scene-cut detection is pixel-level** (`histogram_correlation` is
+   really `matchTemplate(TM_CCOEFF_NORMED)`) — a fast pan/whip drops the
+   correlation and the frame is discarded. A histogram or perceptual hash
+   would shrug that off, but "is this a cut" and "is this the same shot"
+   are different questions; the current rule errs on the **strict** side
+   (losing a good frame beats keeping a transition frame).
+4. **Extraction uses an input seek** (`-ss` before `-i`, `extract_frame_at`)
+   — cheap (no decoding from 0) and **frame-exact** (verified byte-for-byte
+   against an exact frame index). An output seek decodes from the start
+   instead → for a long 4K clip that is seconds to tens of seconds **per
+   poster** (3 posters → 3×).
+5. **The quality thresholds are calibrated for the 960-wide canvas** —
+   `sharpness_score`'s `/300` and `clutter_score`'s `/30` are **not**
+   resolution-free magic numbers: they match the values measured on a
+   960-wide frame. Change `METRIC_WIDTH` → **re-calibrate both**.
+6. **The dedup threshold is 2.08 % of the frame width** (`DEDUP_METRIC_PX`
+   = 20 px on the 960-wide canvas) — chosen so that **1080p behaves exactly
+   as it always did**. Tighten/loosen it and 4K + 720p follow.
+7. **The snapshot feature still does not sanitise file names** — 人物海报
+   does (`video_core.safe_base_name`), but the snapshot writer **and** its
+   readers (`parse_snapshot_filename` / `scan_existing_snapshots`) would
+   have to change **together**, otherwise 「查看已有截图」 stops recognising
+   the older files. That is a deliberate **debt**, not an oversight.
+8. **The candidate pool is capped at 50** — since the tracks are now built
+   over *all* frames with a face, the cap only decides how many frames are
+   considered at the end; the real limit is `select_best`'s dedup. Raising
+   it buys little.
+
 **Poster dialog** — `PosterDialog(QDialog)`, opened from the main window's 下载海报 button (**the button is hidden as of 2026-11-28 — the entry is closed, the code is kept**). It reads a **spreadsheet of poster links** and downloads the images; it is **independent of the video scan** (no `video_results` needed).
 - **Modeless** (`setModal(False)` + `show()`, not `exec()`): 「下载海报」and 「视频检测」are two **separate features** that merely share the main window. With the poster dialog open the main window still scans, sorts and moves files. The main window keeps the dialog in `self._poster_dialog` (a modeless dialog must be referenced or Python GC takes it away) and re-raises the existing one instead of opening a second. `finished(int)` → `_on_poster_dialog_finished(result=0)` — the slot **must** accept the int, or PySide raises and the reference is never cleared.
 - **Zero third-party dependencies**: `.csv` via the stdlib `csv` module (encoding sniffed utf-8-sig → gbk → utf-8); `.xlsx` via a hand-written parser (`zipfile` + `ElementTree`: `xl/workbook.xml` → first sheet's `r:id` → `xl/_rels/workbook.xml.rels` → the sheet part; strings from `xl/sharedStrings.xml` or `inlineStr`; cell refs like `A1`/`AA1` map to column indexes). **Old binary `.xls` is not supported** — `read_tabular_document` raises `DocumentFormatError` telling the user to re-save as `.xlsx`/`.csv`. Rationale: the project has exactly one third-party dep (PySide6); adding openpyxl/xlrd would touch `build.bat`'s `pip install` and the PyInstaller bundle, and the packaged exe can only be verified on Windows.
