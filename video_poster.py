@@ -74,6 +74,12 @@ SUBJECT_MAX_AREA_RATIO = 0.50
 #: `MAX` ~ `MAX × 这个系数` 这一段平滑地过渡, 过了这段就是旧公式。
 SUBJECT_OVERSIZE_RAMP = 1.5
 
+#: 主体「太小」时的**平滑过渡**从哪开始 (下限的 1/1.5 = 2%)
+#:
+#: 下限那边**本来也有**一个同款的断崖 (3.0% → 1.000, 2.9% → 0.483),
+#: 2026-12-05 按用户要求一起改平滑 —— 跟上限那边对称。
+SUBJECT_UNDERSIZE_RAMP = 1.5
+
 #: 构图理想中心 (横坐标, 纵坐标) —— 黄金分割点附近
 COMPOSITION_CENTER = (0.5, 0.45)
 
@@ -324,19 +330,38 @@ def _oversize_area_part(ratio: float) -> float:
     return 1.0 - (1.0 - tail) * _smoothstep(t)
 
 
+def _undersize_area_part(ratio: float) -> float:
+    """主体**太小**时的面积项 (0 ~ 1)。
+
+    ⚠️ 2026-12-05 改: 原来是 `ratio / MIN × 0.5` —— 在 `ratio == MIN`
+    那里也有个**断崖** (刚过线 → 1.000 一下掉到 0.483)。现在跟上限那边
+    **对称**地改成平滑过渡:
+
+    · `MIN / 1.5` ~ `MIN` 这一段: 用 smoothstep 从旧曲线的值平滑地升到
+      **1.0**
+    · `MIN / 1.5` 之下: **就是旧公式**, 一个字没改
+    """
+    tail = max(0.0, ratio / SUBJECT_MIN_AREA_RATIO) * 0.5
+    ramp_start = SUBJECT_MIN_AREA_RATIO / SUBJECT_UNDERSIZE_RAMP
+    if ratio <= ramp_start:
+        return tail
+    t = (ratio - ramp_start) / (SUBJECT_MIN_AREA_RATIO - ramp_start)
+    return tail + (1.0 - tail) * _smoothstep(t)
+
+
 def subject_score(face: Face | None, frame_w: int, frame_h: int,
                   n_faces: int) -> float:
     """主体性分 (0~1)。
 
     - 没人脸 → 0
-    - 面积占比在合理区间 → 满分, 超出就打折 (上限那边是**平滑**过渡)
+    - 面积占比在合理区间 → 满分, 超出就打折 (两头都是**平滑**过渡)
     - 1~2 张脸最佳 (用户要「一个或者两个」)
     """
     if face is None or frame_w <= 0 or frame_h <= 0:
         return 0.0
     ratio = face.area / float(frame_w * frame_h)
     if ratio < SUBJECT_MIN_AREA_RATIO:
-        area_part = ratio / SUBJECT_MIN_AREA_RATIO * 0.5
+        area_part = _undersize_area_part(ratio)
     elif ratio > SUBJECT_MAX_AREA_RATIO:
         area_part = _oversize_area_part(ratio)
     else:

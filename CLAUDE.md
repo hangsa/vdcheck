@@ -296,16 +296,17 @@ video, **original resolution**.
     - ⚠️ **The upper bound is 50 % (2026-12-05, user request)** — it was
       **75 %**. A subject filling more than half the frame (a 怼脸
       close-up) now gets discounted. At 75 % the subject score is 0.533.
-    - ✅ **The transition above the bound is SMOOTH** (2026-12-05, the
-      user asked): the old `MAX / ratio × 0.5` had a **cliff** at the
-      boundary (50.0 % → 1.000, 50.1 % → 0.643 — a 36-point drop).
-      `_oversize_area_part()` now blends the old curve in with a
-      **smoothstep** over `MAX` … `MAX × SUBJECT_OVERSIZE_RAMP` (1.5):
-      zero slope at both ends, so the join is C¹ continuous. **Past 75 %
-      the old formula is used unchanged** → 「占满画面」 still scores
-      exactly 0.475.
-      - ⚠️ The **lower** bound (3 %) still has the same kind of cliff —
-        it was not part of this change.
+    - ✅ **Both transitions are SMOOTH** (2026-12-05, the user asked):
+      the old formulas had a **cliff** at each bound (upper: 50.0 % →
+      1.000, 50.1 % → 0.643 — a 36-point drop; lower: 3.0 % → 1.000,
+      2.9 % → 0.483).
+      `_oversize_area_part()` blends the old curve in with a
+      **smoothstep** over `MAX` … `MAX × SUBJECT_OVERSIZE_RAMP` (1.5),
+      `_undersize_area_part()` over `MIN / SUBJECT_UNDERSIZE_RAMP` …
+      `MIN` — zero slope at both ends, so both joins are C¹ continuous.
+      **Past the ramps the old formulas are used unchanged** → 「占满
+      画面」 still scores exactly 0.475, and a 2 % face still scores
+      exactly what it used to.
     - The face-count part: **1~2 faces → 1.0**, from 3 faces on it drops
       by 0.25 per extra face → **group scenes are effectively excluded**.
   - 「画面干净」 = 背景不杂乱 (Canny edge density **outside** the subject box)

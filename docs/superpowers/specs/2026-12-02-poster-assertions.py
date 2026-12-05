@@ -173,7 +173,7 @@ check('平滑段的系数 = 1.5 (过渡到上限的 1.5 倍 = 75%)',
 def area_part(ratio):
     """面积项 —— 跟 `subject_score` 里算的完全一样。"""
     if ratio < vp.SUBJECT_MIN_AREA_RATIO:
-        return ratio / vp.SUBJECT_MIN_AREA_RATIO * 0.5
+        return vp._undersize_area_part(ratio)
     if ratio > vp.SUBJECT_MAX_AREA_RATIO:
         return vp._oversize_area_part(ratio)
     return 1.0
@@ -200,6 +200,34 @@ check('★ 过线 1% 不再是「一下掉 36 分」',
       abs(vp.subject_score(face_with_ratio(0.51), 1920, 1080, 1)
           - vp.subject_score(_half, 1920, 1080, 1)) < 0.02,
       f"got={vp.subject_score(face_with_ratio(0.51), 1920, 1080, 1):.4f}")
+
+# ---------------------------------------------------------------------------
+# 下限那边**对称**地改平滑 (2026-12-05 用户要求): 原来 3% 那里也有个
+# 断崖 (3.0% → 1.000, 2.9% → 0.483)
+# ---------------------------------------------------------------------------
+check('下限的平滑系数 = 1.5 (过渡到下限的 1/1.5 = 2%)',
+      vp.SUBJECT_UNDERSIZE_RAMP == 1.5,
+      f'got={vp.SUBJECT_UNDERSIZE_RAMP}')
+
+_min = vp.SUBJECT_MIN_AREA_RATIO
+check('★ 下限处**没有跳变** (以前是 1.000 → 0.483)',
+      abs(area_part(_min - 1e-9) - area_part(_min)) < 1e-6,
+      f"跳变={abs(area_part(_min - 1e-9) - area_part(_min)):.2e}")
+check('★ 下限处的斜率接近 0 (平着接上去)',
+      abs(area_part(_min - 0.001) - 1.0) < 0.02,
+      f"过线 0.1% 之后={area_part(_min - 0.001):.4f}")
+check('★ 单调递增',
+      all(area_part(_min / 1.5 + i * 0.0005)
+          <= area_part(_min / 1.5 + (i + 1) * 0.0005) for i in range(30)))
+check('★ 2% 之下跟**旧公式**一模一样',
+      all(abs(area_part(r) - r / vp.SUBJECT_MIN_AREA_RATIO * 0.5) < 1e-12
+          for r in (0.02, 0.015, 0.01, 0.005, 0.001)))
+check('★ 2% 处的值跟旧公式一致 (0.333)',
+      abs(area_part(0.02) - 0.02 / vp.SUBJECT_MIN_AREA_RATIO * 0.5) < 1e-12)
+check('★ 过线 0.1% 不再是「一下掉一半」',
+      abs(vp.subject_score(face_with_ratio(0.029), 1920, 1080, 1)
+          - vp.subject_score(face_with_ratio(0.03), 1920, 1080, 1)) < 0.02,
+      f"got={vp.subject_score(face_with_ratio(0.029), 1920, 1080, 1):.4f}")
 
 
 # ---------------------------------------------------------------------------
