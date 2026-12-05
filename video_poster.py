@@ -67,6 +67,13 @@ TRACK_MERGE_MAX_AREA_RATIO = 2.0
 SUBJECT_MIN_AREA_RATIO = 0.03
 SUBJECT_MAX_AREA_RATIO = 0.50
 
+#: 主体「太大」时的**平滑过渡**从哪结束 (上限的 1.5 倍 = 75%)
+#:
+#: 2026-12-05: 上限从 75% 降到 50% 时, 50% 那里留下一个**断崖**
+#: (刚过线 → 主体性从 1.000 一下掉到 0.643)。现在用 smoothstep 在
+#: `MAX` ~ `MAX × 这个系数` 这一段平滑地过渡, 过了这段就是旧公式。
+SUBJECT_OVERSIZE_RAMP = 1.5
+
 #: 构图理想中心 (横坐标, 纵坐标) —— 黄金分割点附近
 COMPOSITION_CENTER = (0.5, 0.45)
 
@@ -286,12 +293,43 @@ def clutter_score(background_edge_density: float) -> float:
     return max(0.0, 1.0 - min(1.0, background_edge_density / 30.0))
 
 
+def _smoothstep(t: float) -> float:
+    """经典 smoothstep: 0~1 → 0~1, **两端斜率都是 0**。
+
+    用它做过渡 → 曲线在两端是「平着接上去」的, 不会有折角。
+    """
+    t = max(0.0, min(1.0, t))
+    return t * t * (3.0 - 2.0 * t)
+
+
+def _oversize_area_part(ratio: float) -> float:
+    """主体**太大**时的面积项 (0.25 ~ 1.0)。
+
+    ⚠️ 2026-12-05 改: 原来直接用 `MAX / ratio × 0.5` —— 在 `ratio == MAX`
+    那里有个**断崖** (刚过线 → 1.000 一下掉到 0.643, 中间差 36 分)。
+    现在改成**平滑过渡**:
+
+    · `MAX` ~ `MAX × 1.5` 这一段: 用 smoothstep 从 **1.0** 平滑地降到
+      旧曲线的值
+    · `MAX × 1.5` 之后: **就是旧公式**, 一个字没改
+
+    → 断崖没了 (两端斜率都是 0, C¹ 连续), 而「占满画面」这种极端情况
+    扣得**一样狠** (0.25 → 主体性 0.475, 与以前完全一致)。
+    """
+    tail = max(0.0, SUBJECT_MAX_AREA_RATIO / ratio) * 0.5
+    ramp_end = SUBJECT_MAX_AREA_RATIO * SUBJECT_OVERSIZE_RAMP
+    if ratio >= ramp_end:
+        return tail
+    t = (ratio - SUBJECT_MAX_AREA_RATIO) / (ramp_end - SUBJECT_MAX_AREA_RATIO)
+    return 1.0 - (1.0 - tail) * _smoothstep(t)
+
+
 def subject_score(face: Face | None, frame_w: int, frame_h: int,
                   n_faces: int) -> float:
     """主体性分 (0~1)。
 
     - 没人脸 → 0
-    - 面积占比在合理区间 → 满分, 超出就打折
+    - 面积占比在合理区间 → 满分, 超出就打折 (上限那边是**平滑**过渡)
     - 1~2 张脸最佳 (用户要「一个或者两个」)
     """
     if face is None or frame_w <= 0 or frame_h <= 0:
@@ -300,7 +338,7 @@ def subject_score(face: Face | None, frame_w: int, frame_h: int,
     if ratio < SUBJECT_MIN_AREA_RATIO:
         area_part = ratio / SUBJECT_MIN_AREA_RATIO * 0.5
     elif ratio > SUBJECT_MAX_AREA_RATIO:
-        area_part = max(0.0, SUBJECT_MAX_AREA_RATIO / ratio) * 0.5
+        area_part = _oversize_area_part(ratio)
     else:
         area_part = 1.0
     if n_faces <= 0:

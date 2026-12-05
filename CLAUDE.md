@@ -295,11 +295,17 @@ video, **original resolution**.
     `SUBJECT_MAX_AREA_RATIO`**, and falls off on both sides.
     - ⚠️ **The upper bound is 50 % (2026-12-05, user request)** — it was
       **75 %**. A subject filling more than half the frame (a 怼脸
-      close-up) now gets discounted: `0.50 / ratio × 0.5`. At 75 % the
-      subject score drops from 1.000 to 0.533.
-    - ⚠️ The fall-off is **discontinuous at the boundary**: 50.0 % → 1.000,
-      50.1 % → 0.643. That cliff existed before (at 75 %) — the formula is
-      "full marks, then discount", not a smooth curve.
+      close-up) now gets discounted. At 75 % the subject score is 0.533.
+    - ✅ **The transition above the bound is SMOOTH** (2026-12-05, the
+      user asked): the old `MAX / ratio × 0.5` had a **cliff** at the
+      boundary (50.0 % → 1.000, 50.1 % → 0.643 — a 36-point drop).
+      `_oversize_area_part()` now blends the old curve in with a
+      **smoothstep** over `MAX` … `MAX × SUBJECT_OVERSIZE_RAMP` (1.5):
+      zero slope at both ends, so the join is C¹ continuous. **Past 75 %
+      the old formula is used unchanged** → 「占满画面」 still scores
+      exactly 0.475.
+      - ⚠️ The **lower** bound (3 %) still has the same kind of cliff —
+        it was not part of this change.
     - The face-count part: **1~2 faces → 1.0**, from 3 faces on it drops
       by 0.25 per extra face → **group scenes are effectively excluded**.
   - 「画面干净」 = 背景不杂乱 (Canny edge density **outside** the subject box)

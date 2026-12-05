@@ -161,6 +161,46 @@ check('占比 3% 以下仍然打折 (下限没动)',
       vp.subject_score(face_with_ratio(0.02), 1920, 1080, 1)
       < vp.subject_score(_half, 1920, 1080, 1))
 
+# ---------------------------------------------------------------------------
+# 上限那边的过渡要**平滑** (2026-12-05): 原来是 `MAX/ratio × 0.5` ——
+# 在 50% 那里有个断崖 (1.000 → 0.643, 一下掉 36 分)
+# ---------------------------------------------------------------------------
+check('平滑段的系数 = 1.5 (过渡到上限的 1.5 倍 = 75%)',
+      vp.SUBJECT_OVERSIZE_RAMP == 1.5,
+      f'got={vp.SUBJECT_OVERSIZE_RAMP}')
+
+
+def area_part(ratio):
+    """面积项 —— 跟 `subject_score` 里算的完全一样。"""
+    if ratio < vp.SUBJECT_MIN_AREA_RATIO:
+        return ratio / vp.SUBJECT_MIN_AREA_RATIO * 0.5
+    if ratio > vp.SUBJECT_MAX_AREA_RATIO:
+        return vp._oversize_area_part(ratio)
+    return 1.0
+
+
+_max = vp.SUBJECT_MAX_AREA_RATIO
+check('★ 边界处**没有跳变** (以前是 1.000 → 0.643)',
+      abs(area_part(_max) - area_part(_max + 1e-9)) < 1e-6,
+      f"跳变={abs(area_part(_max) - area_part(_max + 1e-9)):.2e}")
+check('★ 边界处的斜率接近 0 (平着接上去, 不是折下去)',
+      abs(area_part(_max + 0.01) - 1.0) < 0.01,
+      f"过线 1% 之后={area_part(_max + 0.01):.4f}")
+check('★ 单调递减',
+      all(area_part(_max + i * 0.005) >= area_part(_max + (i + 1) * 0.005)
+          for i in range(200)))
+check('★ 过渡段之后跟**旧公式**一模一样 (0.75 起)',
+      all(abs(area_part(r) - max(0.0, _max / r) * 0.5) < 1e-12
+          for r in (0.75, 0.8, 0.9, 1.0, 1.5, 2.0)))
+check('★ 占满画面还是扣得很狠 (面积项 0.25 → 主体性 0.475)',
+      abs(vp.subject_score(face_with_ratio(1.0), 1920, 1080, 1) - 0.475)
+      < 1e-3,
+      f"got={vp.subject_score(face_with_ratio(1.0), 1920, 1080, 1):.4f}")
+check('★ 过线 1% 不再是「一下掉 36 分」',
+      abs(vp.subject_score(face_with_ratio(0.51), 1920, 1080, 1)
+          - vp.subject_score(_half, 1920, 1080, 1)) < 0.02,
+      f"got={vp.subject_score(face_with_ratio(0.51), 1920, 1080, 1):.4f}")
+
 
 # ---------------------------------------------------------------------------
 section('整帧评分')
