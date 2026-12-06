@@ -346,6 +346,8 @@ class VideoMeta:
     sar_den: int = 1
     interlaced: bool = False     # 隔行 → 要 yadif 去梳齿
     hdr: bool = False            # HDR → 要 tone-map, 否则发灰
+    width: int = 0               # 画面宽 (像素) —— 黑边检测要拿它做校验
+    height: int = 0              # 画面高 (像素)
 
     @property
     def sar(self) -> float:
@@ -353,12 +355,12 @@ class VideoMeta:
 
 
 def probe_video_meta(video_path: str) -> VideoMeta:
-    """读视频的规格 (起始时间 / SAR / 隔行 / HDR)。"""
+    """读视频的规格 (起始时间 / SAR / 隔行 / HDR / 画面尺寸)。"""
     meta = VideoMeta()
-    from video_core import no_window_kwargs  # noqa: PLC0415 (惰性: 免得循环导入)
+    from video_core import get_ffprobe_path, no_window_kwargs  # noqa: PLC0415 (惰性)
     try:
         proc = subprocess.run(
-            ['ffprobe', '-v', 'quiet', '-print_format', 'json',
+            [get_ffprobe_path(), '-v', 'quiet', '-print_format', 'json',
              '-show_format', '-show_streams', video_path],
             capture_output=True, timeout=30, **no_window_kwargs())
         data = json.loads(proc.stdout)
@@ -372,6 +374,11 @@ def probe_video_meta(video_path: str) -> VideoMeta:
     for st in data.get('streams') or []:
         if st.get('codec_type') != 'video':
             continue
+        try:
+            meta.width = int(st.get('width') or 0)
+            meta.height = int(st.get('height') or 0)
+        except (TypeError, ValueError):
+            pass
         fo = (st.get('field_order') or '').lower()
         meta.interlaced = fo in ('tt', 'bb', 'tb', 'bt', 'interlaced')
         if (st.get('color_transfer') or '').lower() in HDR_TRANSFERS:
@@ -744,20 +751,24 @@ def _smoothstep(t: float) -> float:
 def shot_score(face_h_ratio: float) -> float:
     """景别分 (0~1): 脸高占画面高的比例 → 「这张海报能不能看出是谁」。
 
-    分段 (全部用 smoothstep, **每个接缝斜率都是 0** → C¹ 连续):
+    分段 (全部用 smoothstep, **每个接缝斜率都是 0** → C¹ 连续)。
+    ⚠️ 下表的具体数字**由常量算出来** —— 改常量时这张表要跟着改
+    (接缝 = `SUBJECT_MIN_FACE_H_RATIO` / `SUBJECT_MAX_FACE_H_RATIO`,
+     斜坡宽度 = `SUBJECT_SHOT_RAMP` 倍):
 
     | 脸高占比 r | 区间 | 景别分 |
     |---|---|---|
     | 0 → 0.0533 | 尾段 | 0 → 0.80 |
     | 0.0533 → 0.08 | 斜坡 | 0.80 → 1.00 |
-    | **0.08 → 0.26** | **甜区** | **1.00** |
-    | 0.26 → 0.39 | 斜坡 | 1.00 → 0.35 |
-    | 0.39 → 1.0 | 尾段 | 0.35 → 0.15 |
+    | **0.08 → 0.36** | **甜区** | **1.00** |
+    | 0.36 → 0.54 | 斜坡 | 1.00 → 0.20 |
+    | 0.54 → 1.0 | 尾段 | 0.20 → 0.05 |
 
     ⚠️ 下限**不是 0** —— 全身/远景是**合法的海报**, 不该打死 (旧实现给
-    它 0.31, 现在给 0.86)。
-    ⚠️ **特写严惩** (用户 2026-12-05: 「不需要特写海报」) → 特写最多 0.35,
-       大特写只有 0.15。
+    它 0.31, 现在给 `SUBJECT_SHOT_MIN_FLOOR` = 0.80)。
+    ⚠️ **特写严惩** (用户 2026-12-05: 「不需要特写海报」) → 特写最多
+       `SUBJECT_SHOT_MAX_FLOOR` = 0.20, 大特写只有
+       `SUBJECT_SHOT_HARD_FLOOR` = 0.05。
     """
     r = max(0.0, float(face_h_ratio))
     lo = SUBJECT_MIN_FACE_H_RATIO
@@ -1868,7 +1879,36 @@ def _encode_jpeg(img) -> bytes | None:
     return bytes(buf) if ok else None
 
 
-def detect_content_rect(video_path: str) -> ContentRect | None:
+def _probe_frame_size(video_path: str) -> tuple[int, int]:
+    """用 ffprobe 读画面宽高 —— 读不到就返回 (0, 0)。
+
+    ⚠️ **必须走 `get_ffprobe_path()`** (2026-12-06): 打包版 Windows 上
+    ffprobe 在 `sys._MEIPASS/ffprobe/ffprobe.exe`, **PATH 上没有** ——
+    写死 `'ffprobe'` 的话打包版永远读不到 → 黑边检不出 → 亮度/边缘密度/
+    景别/构图中心**四个判据全偏**。
+    """
+    from video_core import get_ffprobe_path, no_window_kwargs  # noqa: PLC0415
+    try:
+        probe = subprocess.run(
+            [get_ffprobe_path(), '-v', 'quiet', '-print_format', 'json',
+             '-show_streams', video_path], capture_output=True, timeout=30,
+            **no_window_kwargs())
+        streams = json.loads(probe.stdout)['streams']
+    except Exception:                                   # noqa: BLE001
+        return (0, 0)
+    for st in streams:
+        if st.get('codec_type') != 'video':
+            continue
+        try:
+            return (int(st.get('width') or 0), int(st.get('height') or 0))
+        except (TypeError, ValueError):
+            return (0, 0)
+    return (0, 0)
+
+
+def detect_content_rect(video_path: str,
+                        frame_size: tuple[int, int] | None = None
+                        ) -> ContentRect | None:
     """量出**有效画面**区域 (去掉黑边) —— 2026-12-05 (Phase 3)。
 
     用 ffmpeg 的 `cropdetect` 滤镜: 它扫前 N 帧, 找出比周围暗很多的
@@ -1881,6 +1921,9 @@ def detect_content_rect(video_path: str) -> ContentRect | None:
 
     ⚠️ **宁可漏判也不要误判** —— 检出来的区域小于画面的 40% 就当「没有
     黑边」(暗场景容易被 cropdetect 误判成一大片黑)。
+
+    **`frame_size`** = (宽, 高) —— 已知的话传进来, 省掉一次 ffprobe
+    (调用方 `analyze_video` 刚探测过规格)。
 
     成本: 实测 0.27 秒 / 300 帧 (1080p) → 每个视频多花约 0.2 秒。
     """
@@ -1913,16 +1956,10 @@ def detect_content_rect(video_path: str) -> ContentRect | None:
         return None
     cx, cy, cw, ch = rect
     # 画面尺寸 (用来做合理性检查)
-    try:
-        probe = subprocess.run(
-            ['ffprobe', '-v', 'quiet', '-print_format', 'json',
-             '-show_streams', video_path], capture_output=True, timeout=30,
-            **no_window_kwargs())
-        streams = json.loads(probe.stdout)['streams']
-        vw = int(streams[0].get('width', 0))
-        vh = int(streams[0].get('height', 0))
-    except Exception:                                   # noqa: BLE001
-        return None
+    if frame_size and frame_size[0] > 0 and frame_size[1] > 0:
+        vw, vh = int(frame_size[0]), int(frame_size[1])
+    else:
+        vw, vh = _probe_frame_size(video_path)
     if vw <= 0 or vh <= 0:
         return None
     if cw < vw * BLACKBAR_MIN_RATIO or ch < vh * BLACKBAR_MIN_RATIO:
@@ -1950,22 +1987,30 @@ def analyse_frame(cv2, frame, index: int, timestamp: float,
                   frame_w: int, frame_h: int, portrait: bool,
                   duration_norm: float = 0.0,
                   detect_size: int | None = None,
-                  rect: ContentRect | None = None):
+                  rect: ContentRect | None = None,
+                  scene_corr: float = 1.0,
+                  cascade: bool = True):
     """把一帧算成一个 `FrameScore` (检测 + 质量指标 + 睁度 + 打分)。
 
-    粗筛和精筛**共用**这一个函数 → 两边的判据一定一致。
+    ⚠️ **粗筛和精筛共用这一个函数** (2026-12-06 统一) —— 以前粗筛在
+    `analyze_video` 里**另抄了一份**, 两边会各自漂移 (实测漂了 4 处:
+    级联重检 / 无脸时的字幕分 / 黑边 rect / 转场相关性)。现在只有这一份,
+    粗筛调它时传 `cascade=False` (级联重检是精筛的事) 和 `scene_corr`。
 
-    ⚠️ **级联检测** (2026-12-05): 脸太小 (小于画面高的 `FINE_MIN_FACE_RATIO`)
+    **`scene_corr`** = 与上一帧的相关性 (粗筛用来分组镜头 + 扣转场分;
+    精筛不看这个 —— 那边用邻域稳定性)。
+
+    **`cascade`** (2026-12-05): 脸太小 (小于画面高的 `FINE_MIN_FACE_RATIO`)
     或压根没检到 → 用更大的尺寸 (`FINE_DETECT_SIZE` = 640) 重检一次。
     实测 320 → 640 只多救回 **4%** 的帧, 所以只给「可疑」的帧升级。
     """
     faces = detect_faces(frame, detect_size)
-    if faces:
+    if faces and cascade and detect_size is None:
         biggest = max(faces, key=lambda f: f.area)
-        if biggest.h < frame_h * FINE_MIN_FACE_RATIO and detect_size is None:
+        if biggest.h < frame_h * FINE_MIN_FACE_RATIO:
             faces = detect_faces(frame, FINE_DETECT_SIZE) or faces
     fs = FrameScore(index=index, timestamp=timestamp, faces=faces,
-                    frame_w=frame_w)
+                    frame_w=frame_w, scene_corr=scene_corr)
     if not faces:
         # ⚠️ **字幕分跟有没有脸无关** → 照样算 (2026-12-05)。否则一张
         #    没检到脸的帧会被当成「干净」, 兜底逻辑就判错了。
@@ -2017,20 +2062,19 @@ def _pick_best_in_window(frames: list, exclude_subtitles: bool,
 
     _apply_neighbourhood_stability(cv2, scored)
 
-    pool = scored
+    # ⚠️ **排除走那两个公共函数** (2026-12-06) —— 以前这里**内联复制**
+    #    了一份, 公共函数 `exclude_subtitle_frames` / `exclude_closed_eye_frames`
+    #    反而**一次都没被流水线调用** → 断言脚本测的是没接线的那份。
+    #    现在只有一份实现, 断言脚本测的就是真正在跑的。
+    _img_of = {id(fs): img for fs, img in scored}
+    only = [fs for fs, _img in scored]
     if exclude_subtitles:
-        clean = [p for p in pool if p[0].subtitle <= SUBTITLE_EXCLUDE_LIMIT]
-        if not clean:
-            best = min((p[0].subtitle for p in pool), default=0.0)
-            clean = [p for p in pool
-                     if p[0].subtitle <= best + SUBTITLE_FALLBACK_MARGIN]
-            for fs, _img in clean:
-                fs.subtitle_suspect = True
-        pool = clean
+        only = exclude_subtitle_frames(only)
     if exclude_closed_eyes:
-        open_eyes = [p for p in pool if not p[0].eyes_closed]
-        if open_eyes:
-            pool = open_eyes
+        only = exclude_closed_eye_frames(only)
+    pool = [(fs, _img_of[id(fs)]) for fs in only]
+    if not pool:
+        return None, None
     return max(pool, key=lambda p: p[0].score)
 
 
@@ -2091,8 +2135,16 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
 
     **阶段2 (跟踪)**: 用**所有**有脸的帧建轨迹, 统计「谁出现最久」。
 
-    **阶段3 (选候选)**: 加上「出现时长」的加成后, 按**最终分**取 top
-    `max_candidates` 帧。
+    **阶段3 (打分 + 镜头分组)**: 加上「出现时长」的加成后重算最终分,
+    并把整条采样序列按转场切成若干镜头 (一个镜头只留一帧)。
+
+    **阶段4 (精筛, 2026-12-05 Phase 2)**: 取分数最高的 `FINE_CANDIDATES`
+    个候选, 各自在 ±1 秒的邻域里按 8 fps **原分辨率**重采样, 重跑判据,
+    取最好的一帧 —— **排除字幕/闭眼在这一层做** (粗筛 1 fps 排除会把
+    候选池砍光, 而 8 fps 邻域里干净帧多 6~16 倍)。
+
+    **阶段5 (选片)**: 去重 + 取 top `max_candidates` 帧 (在 GUI 里
+    `select_best` 做)。
 
     ⚠️ **阶段2/3 的顺序是 2026-12-05 改的**: 以前先用「不带时长加成」
     的分取 top 50, 再只用这 50 帧建轨迹 → 「出现最久」的统计只发生在那
@@ -2107,8 +2159,8 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
     分析途中会被打断 → 抛 `AnalysisCancelled`。
 
     **`exclude_subtitles`** (2026-12-05): True = 把「字幕分」超线的帧
-    从候选池里踢掉 (海报上有字幕很难看)。**全被踢光就退回全部** ——
-    绝不能因为「每帧都有字幕」就一颗都不剩。
+    从候选池里踢掉 (海报上有字幕很难看)。**全被踢光就退回「最不坏」的
+    那批** —— 绝不能因为「每帧都有字幕」就一颗都不剩。
     扣分那一步 (`frame_score` 里的 `SUBTITLE_PENALTY`) **一直都在**,
     这个开关只是额外把「明显有字幕」的先踢掉。
 
@@ -2116,8 +2168,10 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
     闭着眼」的帧踢掉 (闭着眼的画面当海报像睡着了)。同样有兜底: 全被踢光
     就退回全部。判不出来的情况 (侧脸 / 脸太小) **不拒**。
 
-    ⚠️ 这两个排除都发生在**轨迹和时长加成之后** → 「谁出现得最久」的
-    统计不受影响。
+    ⚠️ 这两个排除**只在精筛阶段做** (2026-12-05 Phase 2) —— 粗筛只有
+    1 帧/秒, 在那一层排除会把候选池砍到 8/8/8 (实测), 而「字幕是间歇
+    出现的」→ 加密采样才看得见干净的间隙。排除发生在**轨迹和时长加成
+    之后** → 「谁出现得最久」的统计不受影响。
     """
     cv2 = _cv2()
     import numpy as np  # noqa: PLC0415
@@ -2142,7 +2196,8 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
     # ⚠️ **黑边 (有效画面区域) —— 每个视频量一次** (2026-12-05, Phase 3)。
     #    实测: 带黑边的电影源 → 上下各 140 像素 (占画面高 26%)。
     #    不裁掉的话 **亮度/对比度/边缘密度/景别/构图中心** 五个判据全偏。
-    _rect = detect_content_rect(video_path)
+    _rect = detect_content_rect(video_path,
+                                frame_size=(_meta.width, _meta.height))
 
     frames_iter = iter_sampled_frames(video_path, sample_fps, start, span,
                                       meta=_meta)
@@ -2165,24 +2220,14 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
                 corr = histogram_correlation(prev_small, small)
             prev_small = small
 
-            faces = detect_faces(frame)
-            fs = FrameScore(index=index, timestamp=ts, faces=faces,
-                            scene_corr=corr, frame_w=frame_w)
-            if faces:
-                sharp, bright, contrast, clutter, sub = frame_metrics(
-                    cv2, frame, faces, _rect)
-                fs.sharpness = sharp
-                fs.brightness = bright
-                fs.contrast = contrast
-                fs.clutter = clutter
-                fs.subtitle = sub
-                fs.subject = max(faces, key=lambda f: f.area)
-                # ⚠️ **闭眼检测要在原图上做** (2026-12-05): 检测是在 320
-                # 长边的缩略图上跑的, 缩略图里的眼睛只有几个像素, 量不出来。
-                # 这里只量**睁度**, 「算不算闭眼」等轨迹建好之后再定
-                # (`apply_eye_normalization` —— 要用「此人自己的 p90」)。
-                fs.eye_openness = measure_eye_openness(cv2, frame, fs.subject)
-                fs.score = frame_score(fs, frame_w, frame_h, portrait=portrait)
+            # ⚠️ **粗筛也走 `analyse_frame`** (2026-12-06) —— 以前粗筛在
+            #    这里**另抄了一份**判据计算, 两边各自漂移 (实测漂了 4 处:
+            #    级联重检 / 无脸时的字幕分 / 黑边 rect / 转场相关性)。
+            #    现在只有 `analyse_frame` 一份; 粗筛只关掉「级联重检」
+            #    (那是精筛的事 —— 粗筛要的是快)。
+            fs = analyse_frame(cv2, frame, index, ts, frame_w, frame_h,
+                               portrait, duration_norm=0.0,
+                               rect=_rect, scene_corr=corr, cascade=False)
             scored.append(fs)
             if fs.subject is not None:
                 raw_by_index[index] = (fs.subject.x, fs.subject.y,

@@ -262,11 +262,13 @@ video, **original resolution**.
 > 📖 **功能逻辑的技术说明**（流水线全图、每个判据的数字、实测数据、代码地图）
 > 在 [`docs/人物海报.md`](docs/人物海报.md)。下面记的是**取舍与坑**。
 >
-> ⚠️ **优化中**（2026-12-05）—— 审查文档 [`docs/人物海报方案审查与优化建议.docx`](docs/人物海报方案审查与优化建议.docx)
+> ⚠️ **优化中**（2026-12-05 起）—— 审查文档 [`docs/人物海报方案审查与优化建议.docx`](docs/人物海报方案审查与优化建议.docx)
 > 逐条核对后定了三份文档：[`人物海报优化方案.md`](docs/人物海报优化方案.md)（核对 + 取舍）·
 > [`人物海报优化spec.md`](docs/人物海报优化spec.md)（实现规格）·
 > [`人物海报优化实施计划.md`](docs/人物海报优化实施计划.md)（任务分解）。
-> **Phase 1 已落地**（判据大改，见下）；Phase 2（两阶段采样）/ 3（工程细节）/ 4 待做。
+> **Phase 1（判据大改）/ 2（两阶段采样）/ 3 的黑边 + 源素材规格 已落地**
+> （见下）；**2026-12-06 又做了一次整体梳理**，修了三个真 bug 并把三份
+> 文档跟代码对齐。剩下的：人工标注（Top-N 命中率）/ Windows 实机 / GPU 基准。
 
 - **Entry is INSIDE the snapshot dialog**, not the main window. The user's flow is
   「检测 → 进弹窗 → 出图」→ the file list is the **same** `video_results`, so
@@ -693,6 +695,30 @@ video, **original resolution**.
     (`from video_core import no_window_kwargs`), 免得循环导入。
   - 定点截图那边 (`video_core.run_ffprobe` / `_run_extract`) **本来就有**
     这个保护 —— 人物海报是漏网的。
+- **`ffprobe` must go through `video_core.get_ffprobe_path()`** (2026-12-06)
+  — the bundled `ffprobe.exe` lives in `sys._MEIPASS/ffprobe/` and is **not
+  on PATH** in the packaged build. `video_poster` used to hard-code
+  `'ffprobe'` in two places → on the packaged Windows build the **black-bar
+  detection and the whole source-spec probe silently failed** (four criteria
+  biased: brightness / edge density / shot size / composition centre).
+  `ffmpeg` was always fine (`video_poster.ffmpeg_path()` →
+  `get_ffmpeg_path()`) — only ffprobe was missed.
+- **The coarse pass and the fine pass share ONE scoring function**
+  (`video_poster.analyse_frame`) — the coarse pass used to have its **own
+  copy** of the detection + metrics + scoring block inside `analyze_video`,
+  and the two drifted (4 places: the 640 cascade re-detect, the subtitle
+  score for face-less frames, the black-bar `rect`, the scene correlation).
+  `analyse_frame` now takes `scene_corr` and `cascade` so both callers
+  share the code. ⚠️ **If you add a criterion, add it to `analyse_frame`**
+  — putting it back inline in `analyze_video` re-creates the drift.
+- **The exclusion helpers are the ones the pipeline actually calls**
+  (`exclude_subtitle_frames` / `exclude_closed_eye_frames`) — the fine
+  stage used to **re-implement** them inline, so the two public functions
+  were **never called by the pipeline** and the assertion scripts were
+  testing a dead copy. Now `_pick_best_in_window` calls them.
+- **Every parameter control is disabled while a run is in flight** — the
+  worker snapshots the parameters at start, so a control left enabled
+  (「裁掉黑边」 and the output path used to be) silently did nothing.
 - **Naming**: the worker is `_best_frames_worker`, **not** `_poster_worker` —
   that name already belongs to the 「下载海报」download worker, and a collision
   silently calls the wrong function. The message prefixes are `best_*` for the

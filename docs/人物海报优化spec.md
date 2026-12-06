@@ -19,7 +19,7 @@
 | # | 决策 | 取舍 | 备注 |
 |---|---|---|---|
 | D1 | 闭眼判据 | **主体那张脸闭眼就拒**（= 审查选项 b） | 用户原话是「全都闭眼」，那是**更松**的规则；选项 (c) 在逻辑上**等价于 (b)**（全员闭 ⇒ 主体也闭） |
-| D2 | 主体性判据 | **景别（脸高占画面高）**，零依赖 | 〔暂定〕分档 0.08 / 0.26 / 0.39。**用户 2026-12-05 明确：「不需要特写海报」** → 特写档要**严惩**（0.35 / 0.15），不是轻扣 |
+| D2 | 主体性判据 | **景别（脸高占画面高）**，零依赖 | 〔已定〕分档 0.08 / 0.36 / 0.54。**用户 2026-12-05 明确：「不需要特写海报」** → 特写档要**严惩**（0.20 / 0.05），不是轻扣 |
 | D3 | 黑边 | 指标按有效画面算；**出图裁不裁做成开关，默认关** | 裁了画面比例会变 |
 | D4 | 台标 / 水印 | 算「画面不干净」 | 〔暂定〕本期只识别 + 标注，不做自动裁角 |
 | D5 | 采样率滑块 | 改名为「**粗筛**采样率」，精筛固定 8 fps | |
@@ -142,17 +142,19 @@ def shot_score(face_h_ratio: float) -> float:
     | 0.54 → 1.0 | 尾段 | 0.20 → 0.05 |
 
     ⚠️ 下限**不是 0** —— 全身/远景是**合法的海报**, 不该打死 (旧实现
-    给它 0.31, 现在给 0.86)。
-    ⚠️ **特写严惩** (用户 2026-12-05: 「不需要特写海报」) → 特写最多 0.35,
-       大特写只有 0.15。
+    给它 0.31, 现在给 0.80)。
+    ⚠️ **特写严惩** (用户 2026-12-05: 「不需要特写海报」) → 特写最多 0.20,
+       大特写只有 0.05。
     """
 ```
 
-**`subject_score` 改签名**：`subject_score(face, frame_h, n_faces)` ——
-**去掉 `frame_w`**（面积占比不再需要它）。调用点只有 `frame_score` 和断言脚本。
+**`subject_score` 改签名**：`subject_score(face, frame_h, n_faces, rect)` ——
+**去掉 `frame_w`**（面积占比不再需要它），**加上 `rect`**（有效画面区域，
+黑边不算进景别的分母）。调用点只有 `frame_score` 和断言脚本。
 
 ```python
-def subject_score(face: Face | None, frame_h: int, n_faces: int) -> float:
+def subject_score(face: Face | None, frame_h: int, n_faces: int,
+                  rect: ContentRect | None = None) -> float:
     if face is None or frame_h <= 0:
         return 0.0
     shot = shot_score(face.h / float(frame_h))
@@ -183,7 +185,7 @@ def subject_score(face: Face | None, frame_h: int, n_faces: int) -> float:
 | `P1-SHOT-04` | 脸高 5% 的全身镜头 → 主体性 ≥ 0.80（**旧实现 0.31**） |
 | `P1-SHOT-05` | ⚠️ **特写必须输给胸像**：脸高 55% 的特写 → 主体性 ≤ 0.50（**旧实现 1.00**） |
 | `P1-SHOT-06` | 脸数项不变：3 张脸比 1 张脸低 0.25 × 0.3 |
-| `P1-SHOT-07` | `subject_score` 新签名只收 3 个参数（旧的 4 参调用必须 TypeError） |
+| `P1-SHOT-07` | `subject_score` 新签名收 4 个参数（`face, frame_h, n_faces, rect`；旧的 4 参 `frame_w` 调用必须 TypeError） |
 
 ### 1.2 评分函数：排序用**未截断**的分
 
@@ -248,7 +250,8 @@ def clutter_score(background_edge_density: float) -> float:
 
 ```python
 def frame_score(fs: FrameScore, frame_w: int, frame_h: int,
-                portrait: bool = False, duration_norm: float = 0.0) -> float:
+                portrait: bool = False, duration_norm: float = 0.0,
+                rect: ContentRect | None = None) -> float:
     """给一帧打总分。
 
     ⚠️ **上限不截断** —— 截断会把「时长加成」和「字幕扣分」吃掉
@@ -491,14 +494,21 @@ def apply_eye_normalization(frames: list[FrameScore],
                             tracks: list[Track]) -> None:
     """按「此人自己的睁度 90 分位」归一化, 就地写 `frames[i].eyes_closed`。
 
-    判定: `openness < max(EYE_CLOSED_THRESHOLD, EYE_RELATIVE_RATIO × p90)`
-    —— 天生小眼睛/半闭眼的人不会天天被拒。
+    判定: `openness < min(EYE_CLOSED_THRESHOLD, EYE_RELATIVE_RATIO × p90)`
+    —— 取**更小**的那个: 天生小眼睛/半闭眼的人门槛更低 (不会被天天被拒),
+    眼睛大的人门槛更严 (比通用下限还严)。
+
+    ⚠️ **写成 `max` 就把「按本人归一化」整个作废了** —— `max` 的结果永远
+    ≥ 0.04 (通用下限) → 小眼睛的人跟用绝对阈值没区别, 大眼睛的人反而
+    被放松。代码里是 `min` (见 `video_poster.apply_eye_normalization`)。
 
     ⚠️ 样本 < 10 个的轨迹 → 只用绝对阈值 (p90 不可靠)。
     """
 ```
 
-**删除**：`frame_eyes_closed`（被 `subject_eyes_closed` 取代）。
+**保留**：`frame_eyes_closed`（旧的「所有人脸都闭」版本）—— 2026-12-06 复查：
+函数还在 `video_poster.py` 里，断言脚本还在用它，所以**没删**。但**流水线
+不用它**（用 `subject_eyes_closed`）。
 `face_eyes_closed` 保留（单脸判据，内部实现不变）。
 
 **断言**：
@@ -581,11 +591,12 @@ FINE_SPAN_SECONDS = 1.0
 #: 精筛阶段的采样率 (帧/秒)
 FINE_FPS = 8.0
 #: 精筛的候选个数
-FINE_CANDIDATES = 20
+FINE_CANDIDATES = 12
 
 def iter_window_frames(video_path: str, center_seconds: float,
                         span: float = FINE_SPAN_SECONDS,
-                        fps: float = FINE_FPS):
+                        fps: float = FINE_FPS,
+                        meta: VideoMeta | None = None):
     """抽 `center ± span` 的窗口, **原始分辨率**, 逐帧 yield (ts, frame)。
 
     ⚠️ **必须原分辨率** —— 实测: 睁度判据在 960 宽缩略图上与原图
@@ -641,8 +652,27 @@ def iter_window_frames(video_path: str, center_seconds: float,
 ### 3.1 黑边
 
 ```python
-def detect_black_bars(video_path: str) -> tuple[int, int, int, int] | None:
-    """跑一次 cropdetect, 返回有效画面区域 (x, y, w, h)。
+@dataclass
+class ContentRect:
+    """有效画面区域 (黑边之外的部分)。"""
+    x: int = 0
+    y: int = 0
+    w: int = 0
+    h: int = 0
+
+    @property
+    def valid(self) -> bool:
+        return self.w > 0 and self.h > 0
+
+
+def detect_content_rect(video_path: str,
+                        frame_size: tuple[int, int] | None = None
+                        ) -> ContentRect | None:
+    """跑一次 cropdetect, 返回有效画面区域。
+
+    ⚠️ **函数名 2026-12-06 从 `detect_black_bars` 改成 `detect_content_rect`**
+    —— 返回的是 dataclass 不是 tuple, 而且「内容区域」比「黑边」准确
+    (左右也可能有黑边)。
 
     成本: 实测 0.27 秒 / 300 帧 (1080p)。
     """
@@ -677,19 +707,49 @@ def detect_black_bars(video_path: str) -> tuple[int, int, int, int] | None:
 
 ## 5. 断言清单（汇总）
 
-| 阶段 | 脚本 | 断言数 | 覆盖 |
-|---|---|---|---|
-| Phase 1 | `docs/superpowers/specs/2026-12-05-poster-shot-score-assertions.py` | ~24 | §1.1 景别 |
-| Phase 1 | `.../2026-12-05-poster-score-clamp-assertions.py` | ~18 | §1.2 评分 |
-| Phase 1 | `.../2026-12-05-poster-shots-dedup-assertions.py` | ~20 | §1.3 + §1.4 |
-| Phase 1 | `.../2026-12-05-poster-subtitle-fallback-assertions.py` | ~10 | §1.5 |
-| Phase 1 | `.../2026-12-05-poster-eye-subject-assertions.py` | ~16 | §1.6 |
-| Phase 1 | `.../2026-12-05-poster-naming-assertions.py` | ~10 | §1.7 |
-| Phase 2 | `.../2026-12-05-poster-fine-stage-assertions.py` | ~20 | §2 |
-| Phase 3 | `.../2026-12-05-poster-blackbar-assertions.py` | ~14 | §3.1 |
+⚠️ **2026-12-06 更正**：下面这张表原先写的 4 个脚本名是**规划时的名字**，
+实现时拆开/改名了 —— 那 4 个文件**从来没存在过**。下表是**实际存在的文件**。
+
+| 阶段 | 脚本 | 覆盖 |
+|---|---|---|
+| Phase 1 | `docs/superpowers/specs/2026-12-02-poster-assertions.py` | §1.1 景别 / §1.2 评分 / §1.3 镜头分组 |
+| Phase 1 | `.../2026-12-05-poster-score-assertions.py` | §1.2 评分（加性加成 / 不截断 / 字幕扣分 / 干净度除数）|
+| Phase 1 | `.../2026-12-05-poster-shots-dedup-assertions.py` | §1.3 + §1.4 镜头分组 + 去重 |
+| Phase 1 | `.../2026-12-05-poster-subtitle-assertions.py` | §1.5 字幕（检测 / 扣分 / 排除 / 兜底）|
+| Phase 1 | `.../2026-12-05-poster-eye-closed-assertions.py` | §1.6 闭眼（判主体脸 / 排除 / 兜底 / 关键点）|
+| Phase 1 | `.../2026-12-05-poster-eye-norm-assertions.py` | §1.6 同人归一化 |
+| Phase 1 | `.../2026-12-05-poster-naming-assertions.py` | §1.7 命名 |
+| Phase 1 | `.../2026-12-05-poster-profile-assertions.py` | 侧脸判据（2026-12-05 用户看图后加的）|
+| Phase 2 | `.../2026-12-05-poster-fine-stage-assertions.py` | §2 精筛 |
+| Phase 3 | `.../2026-12-05-poster-blackbar-assertions.py` | §3.1 黑边 |
+| Phase 3 | `.../2026-12-05-poster-source-spec-assertions.py` | §3.2 源素材规格 |
+| 补充 | `.../2026-12-06-poster-composition-stability-assertions.py` | 构图两条检查 + 邻域稳定性 |
+| 补充 | `.../2026-12-06-poster-p0-fixes-assertions.py` | 三个 P0 的修复 + 粗筛精筛共用判据 + `iter_window_frames` |
+| 工程 | `.../2026-12-05-no-console-window-assertions.py` | Windows 上别弹 ffmpeg 控制台窗口 |
 | Phase 0 | `.../2026-12-05-poster-eval-assertions.py` | 评测脚本（不是断言） | 见实施计划 |
 
 **每个阶段的脚本必须独立可跑**（`QT_QPA_PLATFORM=offscreen python3 <脚本>` → 退出码 0）。
+
+### 5.1 断言 ID 的可追溯性（2026-12-06 补）
+
+⚠️ **本文档里的断言 ID（`P1-SHOT-01`…）原先一个都没落到脚本里** —— 它们
+只是文档里的编号，`docs/superpowers/specs/` 里搜不到。下表是 **ID → 实际
+断言位置** 的对照（断言本身在脚本里没有写 ID，靠**行为**对上）：
+
+| ID 前缀 | 落在哪个脚本 |
+|---|---|
+| `P1-SHOT-*` | `2026-12-02-poster-assertions.py`（景别分档 / 主体性）|
+| `P1-CLEAN-*` | `2026-12-02-poster-assertions.py` + `2026-12-05-poster-score-assertions.py`（干净度除数）|
+| `P1-SCORE-*` | `2026-12-05-poster-score-assertions.py` |
+| `P1-DEDUP-*` | `2026-12-05-poster-shots-dedup-assertions.py` |
+| `P1-SUB-*` | `2026-12-05-poster-subtitle-assertions.py` |
+| `P1-EYE-*` | `2026-12-05-poster-eye-closed-assertions.py` + `...-eye-norm-assertions.py` |
+| `P1-NAME-*` | `2026-12-05-poster-naming-assertions.py` |
+| `P2-WIN-*` | `2026-12-05-poster-fine-stage-assertions.py`（窗口）+ `2026-12-06-poster-p0-fixes-assertions.py`（`iter_window_frames` 本身）|
+| `P3-BAR-*` | `2026-12-05-poster-blackbar-assertions.py` |
+
+> **下一步（可选）**：把这些 ID 写进脚本的断言名里，做到「文档里的编号 ↔ 脚本里
+> 的一行」双向可查。现在靠行为对照，已经能查，但费劲。
 
 ---
 
@@ -720,7 +780,17 @@ def detect_black_bars(video_path: str) -> tuple[int, int, int, int] | None:
 | `EYE_CLOSED_THRESHOLD` | 0.04 | P1 | 〔暂定〕Phase 0 重标 |
 | `FINE_SPAN_SECONDS` | 1.0 | P2 | |
 | `FINE_FPS` | 8.0 | P2 | |
-| `FINE_CANDIDATES` | 20 | P2 | |
+| `FINE_CANDIDATES` | 12 | P2 | 规划时写的 20 → 实测 **20 次邻域重采样太慢**, 12 张够填满「每视频 3 张」|
+| `FINE_DETECT_SIZE` | 640 | P2 | 小脸升级重检 |
+| `FINE_MIN_FACE_RATIO` | 0.05 | P2 | 脸高小于画面高的 5% → 升级 |
+| `FINE_JPEG_QUALITY` | 95 | P2 | 出图用的 JPEG 质量 |
+| `FINE_UNSTABLE_THRESHOLD` / `_PENALTY` | 0.20 / 0.10 | 补充 | 邻域稳定性（溶帧）|
+| `FACE_CUT_MARGIN_FRAC` / `FACE_CUT_PENALTY` | 0.01 / 0.15 | 补充 | 脸被画面边缘截断 |
+| `HEADROOM_MAX` / `HEADROOM_PENALTY` | 0.12 / 0.05 | 补充 | 头顶留白过多 |
+| `BLACKBAR_DETECT` | `cropdetect=24:2:0` | P3 | ⚠️ 不能用默认的 `round=16`（会把 640×360 报成 640×352）|
+| `BLACKBAR_PROBE_FRAMES` | 200 | P3 | |
+| `BLACKBAR_MIN_RATIO` | 0.40 | P3 | 检出来的区域太小 → 当没有黑边 |
+| `HDR_TRANSFERS` | `('smpte2084', 'arib-std-b67')` | P3 | PQ / HLG |
 
 ---
 

@@ -1701,8 +1701,8 @@ class PosterPanel(QWidget):
         self._dialog = dialog
         self._files = list(files)
         self._output_dir = output_dir
-        # {视频下标: [(图片路径, 评分), ...]}
-        self._results: dict[int, list[tuple[str, float]]] = {}
+        # {视频下标: [(图片路径, 评分, 是否「可能含字幕」), ...]}
+        self._results: dict[int, list[tuple[str, float, bool]]] = {}
         self._failed: dict[int, str] = {}
         self._state = 'idle'      # idle / running / done
         self._cancel = threading.Event()
@@ -1780,9 +1780,9 @@ class PosterPanel(QWidget):
         row.addWidget(QLabel('输出地址:'))
         self.output_edit = QLineEdit(self._output_dir)
         row.addWidget(self.output_edit, 1)
-        browse_btn = QPushButton('浏览')
-        browse_btn.clicked.connect(self._browse_output_dir)
-        row.addWidget(browse_btn)
+        self.browse_btn = QPushButton('浏览')
+        self.browse_btn.clicked.connect(self._browse_output_dir)
+        row.addWidget(self.browse_btn)
         root.addLayout(row)
 
         # === 中间: 预览区 ===
@@ -1892,10 +1892,16 @@ class PosterPanel(QWidget):
         self._dialog._poll_timer.start()
         # 参数在**开跑那一刻**就定死了 (worker 拿的是快照) → 跑的过程中
         # 不让改, 免得界面上的格数和实际产出的张数对不上。
+        # ⚠️ **每一个会喂给 worker 的控件都要禁** (2026-12-06 补): 以前
+        #    「裁掉黑边」和输出地址**没禁** → 跑的过程中改了不生效, 用户
+        #    以为改了 (出来的东西却不是那样)。
         self.limit_spin.setEnabled(False)
         self.sample_spin.setEnabled(False)
         self.subtitle_check.setEnabled(False)
         self.closed_eye_check.setEnabled(False)
+        self.blackbar_check.setEnabled(False)
+        self.output_edit.setEnabled(False)
+        self.browse_btn.setEnabled(False)
         for labels in self._preview_labels:
             for lbl in labels:
                 # 先图后字 —— `setPixmap` 会清掉文字 (见 _paint_row 的注释)
@@ -1924,11 +1930,18 @@ class PosterPanel(QWidget):
             q.put(('best_failed', (-1, str(exc))))
             q.put(('best_done', (0, len(self._files), True)))
             return
-        _best_frames_worker(self._files, output_dir, cancel_event, q,
-                            limit_per_video=limit, sample_fps=sample_fps,
-                            exclude_subtitles=exclude_subtitles,
-                            exclude_closed_eyes=exclude_closed_eyes,
-                            crop_blackbars=crop_blackbars)
+        try:
+            _best_frames_worker(self._files, output_dir, cancel_event, q,
+                                limit_per_video=limit, sample_fps=sample_fps,
+                                exclude_subtitles=exclude_subtitles,
+                                exclude_closed_eyes=exclude_closed_eyes,
+                                crop_blackbars=crop_blackbars)
+        except Exception as exc:                        # noqa: BLE001
+            # ⚠️ **必须有兜底** (2026-12-06): worker 整个炸掉时不会发
+            #    `best_done` → 界面上的参数控件**永远灰着**, 界面看着像
+            #    卡死了。宁可报个错, 也要把界面还回去。
+            q.put(('best_failed', (-1, f'人物海报出错: {exc}')))
+            q.put(('best_done', (0, len(self._files), True)))
 
     def cancel(self) -> None:
         self._cancel.set()
@@ -1970,6 +1983,9 @@ class PosterPanel(QWidget):
             self.sample_spin.setEnabled(True)
             self.subtitle_check.setEnabled(True)
             self.closed_eye_check.setEnabled(True)
+            self.blackbar_check.setEnabled(True)
+            self.output_edit.setEnabled(True)
+            self.browse_btn.setEnabled(True)
             self._dialog._on_poster_done(done, total, cancelled)
             return True
         return False
@@ -2041,7 +2057,10 @@ class PosterPanel(QWidget):
         items = self._results.get(row, [])
         if index >= len(items):
             return
-        path, score = items[index]
+        # ⚠️ 结果是**三元组** (路径, 评分, 「可能含字幕」标记) —— 2026-12-05
+        #    加角标时改的, 这里以前还按二元组解包 → ValueError → **点放大
+        #    一点反应都没有** (打包版看不到报错)。
+        path, score = items[index][0], items[index][1]
         dlg = EnlargeDialog(self, path,
                              f'{os.path.basename(path)}  评分 {score * 100:.1f}')
         dlg.exec()
