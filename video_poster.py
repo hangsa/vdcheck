@@ -308,7 +308,21 @@ FINE_CANDIDATES = 12          # 做精筛的候选个数 (多了就慢)
 FINE_DETECT_SIZE = 640        # 精筛时的检测尺寸 (粗筛是 320)
 FINE_MIN_FACE_RATIO = 0.05    # 脸高小于画面高的 5% → 升到 640 重检
 FINE_UNSTABLE_PENALTY = 0.10  # 邻域里「跟前后都不像」的帧 (叠影) 的扣分
+#: 跟前后邻帧的差异都要**超过**它, 才算「叠影/溶帧」 (2026-12-06)
+#:
+#: ⚠️ **为什么要「都」超过**: 镜头切换时, 新镜头的第一帧只跟**一个**邻帧
+#:    不同 (另一个还是同镜头) → 差值取 min → 不算叠影 ✓;
+#:    溶帧/叠影是**两边都**不像 → 才该扣分。
+FINE_UNSTABLE_THRESHOLD = 0.20
 FINE_JPEG_QUALITY = 95        # 精筛选中的帧存成 JPEG 的质量 (给海报用)
+
+#: 构图的两条附加检查 (2026-12-06)
+#: 脸框**被画面边缘截断** —— 脸缺了一块, 当海报认不出是谁
+FACE_CUT_MARGIN_FRAC = 0.01   # 离边缘小于 1% 就算「贴着边」
+FACE_CUT_PENALTY = 0.15
+#: 头顶**留白过多** —— 人站在画面下三分之一, 上半张全是空的
+HEADROOM_MAX = 0.12           # 头顶留白超过画面高的 12% 才开始扣
+HEADROOM_PENALTY = 0.05
 
 #: ---------------------------------------------------------------------------
 # 黑边 (letterbox) 处理 (2026-12-05, Phase 3)
@@ -815,6 +829,53 @@ def profile_score(face: Face | None) -> float:
     return max(a, b)
 
 
+def face_cut_ratio(face: Face | None, frame_w: int, frame_h: int,
+                   rect: ContentRect | None = None) -> float:
+    """脸框**被画面边缘截断**的程度 (0~1) —— 2026-12-06。
+
+    脸缺了一块 → 当海报认不出是谁 → 该扣分。
+
+    判据: 脸框四条边里**最小**的一条到画面边缘的距离 < 画面尺寸的
+    `FACE_CUT_MARGIN_FRAC` (1%) → 算「贴着边」。
+    """
+    if face is None:
+        return 0.0
+    x0 = rect.x if (rect is not None and rect.valid) else 0
+    y0 = rect.y if (rect is not None and rect.valid) else 0
+    w = rect.w if (rect is not None and rect.valid) else frame_w
+    h = rect.h if (rect is not None and rect.valid) else frame_h
+    if w <= 0 or h <= 0:
+        return 0.0
+    margins = (face.x - x0, (x0 + w) - (face.x + face.w),
+               face.y - y0, (y0 + h) - (face.y + face.h))
+    m = min(margins)
+    lim_x = w * FACE_CUT_MARGIN_FRAC
+    lim_y = h * FACE_CUT_MARGIN_FRAC
+    # 哪条边最近就用哪条边的阈值
+    lim = lim_x if abs(m - margins[0]) == abs(m - margins[1]) else lim_y
+    if m >= lim:
+        return 0.0
+    return max(0.0, 1.0 - m / max(1e-6, lim))
+
+
+def headroom_ratio(face: Face | None, frame_h: int,
+                    rect: ContentRect | None = None) -> float:
+    """头顶**留白过多**的程度 (0~1) —— 2026-12-06。
+
+    人站在画面偏下 → 上半张全是空的 → 海报构图不舒服。
+    """
+    if face is None:
+        return 0.0
+    y0 = rect.y if (rect is not None and rect.valid) else 0
+    h = rect.h if (rect is not None and rect.valid) else frame_h
+    if h <= 0:
+        return 0.0
+    gap = (face.y - y0) / float(h)
+    if gap <= HEADROOM_MAX:
+        return 0.0
+    return max(0.0, min(1.0, (gap - HEADROOM_MAX) / max(1e-6, 1.0 - HEADROOM_MAX)))
+
+
 def subject_score(face: Face | None, frame_h: int, n_faces: int,
                   rect: ContentRect | None = None) -> float:
     """主体性分 (0~1)。
@@ -894,6 +955,9 @@ def frame_score(fs: FrameScore, frame_w: int, frame_h: int,
     total -= TRANSITION_PENALTY * max(0.0, 1.0 - (fs.scene_corr or 1.0))
     # 侧脸 → 扣分 (2026-12-05): 侧脸当海报认不出是谁
     total -= PROFILE_PENALTY * profile_score(fs.subject)
+    # ⚠️ **构图的两条附加检查** (2026-12-06): 脸被画面边缘截断 / 头顶留白过多
+    total -= FACE_CUT_PENALTY * face_cut_ratio(fs.subject, frame_w, frame_h, rect)
+    total -= HEADROOM_PENALTY * headroom_ratio(fs.subject, frame_h, rect)
     return max(0.0, total)
 
 
@@ -1939,6 +2003,10 @@ def _pick_best_in_window(frames: list, exclude_subtitles: bool,
 
     ⚠️ 兜底是「**最不坏**」: 全都不合格时, 保留字幕分最低的那批,
     并打上 `subtitle_suspect` 标记 (界面标注「可能含字幕」)。
+
+    ⚠️ **邻域稳定性** (2026-12-06): 算每一帧跟**前后邻帧**的相关性 ——
+    「跟前后**都**不像」的帧是**溶帧/叠影** (镜头切换时只跟一个邻帧不同,
+    不算) → 扣分。
     """
     cv2 = _cv2()
     if not frames:
@@ -1946,6 +2014,8 @@ def _pick_best_in_window(frames: list, exclude_subtitles: bool,
     scored = [(analyse_frame(cv2, img, i, ts, frame_w, frame_h, portrait,
                              duration_norm, rect=rect), img)
               for i, (ts, img) in enumerate(frames)]
+
+    _apply_neighbourhood_stability(cv2, scored)
 
     pool = scored
     if exclude_subtitles:
@@ -1962,6 +2032,46 @@ def _pick_best_in_window(frames: list, exclude_subtitles: bool,
         if open_eyes:
             pool = open_eyes
     return max(pool, key=lambda p: p[0].score)
+
+
+def _apply_neighbourhood_stability(cv2, scored: list) -> None:
+    """邻域稳定性: 「跟前后**都**不像」的帧是溶帧/叠影 → 扣分 (2026-12-06)。
+
+    就地改 `fs.score`。
+
+    ⚠️ **为什么取两个差异的 min**: 镜头切换时, 新镜头的第一帧只跟**一个**
+    邻帧不同 (另一个还在同镜头) → min 小 → **不算**叠影 ✓;
+    溶帧/叠影是**两边都不像** → min 大 → 才扣分 ✓。
+    """
+    if len(scored) < 3:
+        return
+    smalls = []
+    for _fs, img in scored:
+        try:
+            smalls.append(cv2.resize(
+                cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (160, 90)))
+        except Exception:                               # noqa: BLE001
+            smalls.append(None)
+    n = len(scored)
+    for i, (fs, _img) in enumerate(scored):
+        # ⚠️ **必须两个邻帧都有** —— 「跟前后**都**不像」需要两个证据。
+        #    窗口两端只有一个邻帧 → 数据不够, 不判 (否则窗口的边界帧
+        #    会莫名被扣分)。
+        if i == 0 or i >= n - 1:
+            continue
+        diffs = []
+        if smalls[i] is not None and smalls[i - 1] is not None:
+            diffs.append(1.0 - histogram_correlation(smalls[i - 1], smalls[i]))
+        if smalls[i] is not None and smalls[i + 1] is not None:
+            diffs.append(1.0 - histogram_correlation(smalls[i], smalls[i + 1]))
+        if len(diffs) < 2:
+            continue
+        worst = min(diffs)
+        if worst <= FINE_UNSTABLE_THRESHOLD:
+            continue
+        unstable = (worst - FINE_UNSTABLE_THRESHOLD) / (
+            1.0 - FINE_UNSTABLE_THRESHOLD)
+        fs.score = max(0.0, fs.score - FINE_UNSTABLE_PENALTY * unstable)
 
 
 def analyze_video(video_path: str, sample_fps: float = 2.0,

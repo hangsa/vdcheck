@@ -575,6 +575,29 @@ video, **original resolution**.
     ffmpeg's `-ss` (input option) and the `fps` filter both count from the
     **start of the file**, so the sampled frame and the frame re-seeked by
     timestamp are the same one. Asserted in the source-spec script.
+- **The composition got two extra checks** (2026-12-06) — a face **cut off
+  by the frame edge** (≤ 1 % of the frame → up to −0.15) and **too much
+  headroom** above the face (> 12 % of the frame height → up to −0.05).
+  Both are measured against the **effective picture area** (black bars
+  removed), so they are resolution- and letterbox-independent.
+- **Neighbourhood stability** in the fine stage (2026-12-06) — a frame that
+  differs from **both** of its neighbours is a dissolve → up to −0.10. The
+  `min` of the two differences is what matters (at a cut, the new shot's
+  first frame differs from only **one** neighbour) and the window's end
+  frames are skipped (only one neighbour → not enough evidence).
+- ⚠️ **The sharpness and cleanliness terms cancel each other** (measured
+  over 1054 real frames): the background edge density correlates **0.84**
+  with the whole-frame Laplacian, so a busy background *raises* the
+  sharpness score while *lowering* the cleanliness score — the two terms
+  correlate **−0.78**, and their sum discriminates *less* (σ 0.046) than
+  either alone (0.073 / 0.048).
+  - ⚠️ **The obvious fix does NOT work**: computing the sharpness on the
+    **subject region** only moves the correlation to 0.715 / −0.734 (the
+    background being busy usually means the scene is busy). It also does
+    not help the soft 竖屏 material (whole-frame 45–62 vs subject 41–47 —
+    the *face* is soft too; that material is an AI-generated short video
+    with a beauty filter). **Deliberately not done** — it would require
+    re-calibrating the `/300` threshold for no measured gain.
 - **Quality metrics run on a 960-wide thumbnail** (2026-12-05) —
   `video_poster.METRIC_WIDTH = 960`. They used to run at the **native
   resolution** (Laplacian + Canny over 8.3 Mpx on 4K = **18.6 ms/frame**, 57 %
