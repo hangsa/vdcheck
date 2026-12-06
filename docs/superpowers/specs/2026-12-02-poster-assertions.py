@@ -148,8 +148,9 @@ check('★ 特写必须输给胸像',
 check('1 张脸 vs 3 张脸 → 1 张更高',
       vp.subject_score(_chest, 1080, 1) > vp.subject_score(_chest, 1080, 3))
 check('没人 → 0 分', vp.subject_score(None, 1080, 0) == 0.0)
-check('★ 新签名只收 3 个参数 (旧的 4 参调用必须 TypeError)',
-      vp.subject_score.__code__.co_argcount == 3,
+# ⚠️ 2026-12-05 (Phase 3): 第 4 个参数 = 有效画面区域 (黑边)
+check('★ 新签名收 4 个参数 (face, frame_h, n_faces, rect)',
+      vp.subject_score.__code__.co_argcount == 4,
       f"got={vp.subject_score.__code__.co_argcount}")
 
 # ---------------------------------------------------------------------------

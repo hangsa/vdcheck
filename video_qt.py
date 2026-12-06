@@ -1386,7 +1386,8 @@ def _snapshot_worker(files, tokens, output_dir, cancel_event, pause_event,
 
 def _best_frames_worker(files, output_dir, cancel_event, result_queue,
                         limit_per_video=3, sample_fps=2.0, parallel=None,
-                        exclude_subtitles=False, exclude_closed_eyes=False):
+                        exclude_subtitles=False, exclude_closed_eyes=False,
+                        crop_blackbars=False):
     """「人物海报」的 worker (后台线程组)。
 
     ⚠️ 名字**不是** `_poster_worker` —— 那个名字已经被「下载海报」弹窗
@@ -1483,7 +1484,9 @@ def _best_frames_worker(files, output_dir, cancel_event, result_queue,
                 exclude_closed_eyes=exclude_closed_eyes,
                 # 精筛阶段 (2026-12-05, Phase 2) —— 候选邻域加密重采样,
                 # 状态行要能看出「现在在精筛」。
-                stage_cb=lambda st: _stage(r, info.title, st))
+                stage_cb=lambda st: _stage(r, info.title, st),
+                # 出图时裁掉黑边 (2026-12-05, Phase 3) —— 界面开关, 默认关
+                crop_blackbars=crop_blackbars)
         except vp.AnalysisCancelled:
             # 用户点了「停止」—— **不算失败**, 也不计入进度
             return
@@ -1760,6 +1763,20 @@ class PosterPanel(QWidget):
         row.addWidget(self.closed_eye_check)
 
         row.addSpacing(15)
+        # 「裁掉黑边」 (2026-12-05, Phase 3) —— 电影/电视剧源常带黑边。
+        # ⚠️ **默认不勾**: 裁了画面比例会变 (16:9 的电影源 → 2.4:1),
+        #    有人喜欢保留黑边 (那是电影院的观感), 有人不要 → 交给用户选。
+        #    ⚠️ 不管勾不勾, **判据都按「有效画面」算** (黑边不该参与
+        #    亮度/边缘密度/景别/构图中心的计算)。
+        self.blackbar_check = QCheckBox('裁掉黑边')
+        self.blackbar_check.setChecked(False)
+        self.blackbar_check.setToolTip(
+            '出图时把画面四周的黑边裁掉。\n'
+            '⚠️ 裁了画面比例会变 (16:9 的电影源 → 2.4:1)。\n'
+            '不管勾不勾, 选图时都按「有效画面」算。')
+        row.addWidget(self.blackbar_check)
+
+        row.addSpacing(15)
         row.addWidget(QLabel('输出地址:'))
         self.output_edit = QLineEdit(self._output_dir)
         row.addWidget(self.output_edit, 1)
@@ -1889,12 +1906,14 @@ class PosterPanel(QWidget):
             args=(self._output_dir, self.limit_spin.value(),
                   self.sample_spin.value(), self._queue, self._cancel,
                   self.subtitle_check.isChecked(),
-                  self.closed_eye_check.isChecked()))
+                  self.closed_eye_check.isChecked(),
+                  self.blackbar_check.isChecked()))
         self._thread.start()
         return True
 
     def _run(self, output_dir, limit, sample_fps, q, cancel_event,
-             exclude_subtitles=False, exclude_closed_eyes=False) -> None:
+             exclude_subtitles=False, exclude_closed_eyes=False,
+             crop_blackbars=False) -> None:
         """后台线程 —— 只往队列里放**磁盘路径**, QPixmap 留给主线程。"""
         # ⚠️ 建目录**必须走主窗口的那个口子** —— 全项目只有 4 个地方能建
         #    目录 (ensure_snapshot_dir / ensure_poster_dir / _move_files /
@@ -1908,7 +1927,8 @@ class PosterPanel(QWidget):
         _best_frames_worker(self._files, output_dir, cancel_event, q,
                             limit_per_video=limit, sample_fps=sample_fps,
                             exclude_subtitles=exclude_subtitles,
-                            exclude_closed_eyes=exclude_closed_eyes)
+                            exclude_closed_eyes=exclude_closed_eyes,
+                            crop_blackbars=crop_blackbars)
 
     def cancel(self) -> None:
         self._cancel.set()

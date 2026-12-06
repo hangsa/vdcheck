@@ -548,6 +548,33 @@ video, **original resolution**.
      every portrait cell hold 320×569 instead of 101×180 (**10× the
      memory**). The delegate already scaled to fit when painting, so the
      display is unchanged.
+- **Black bars (letterbox) are detected and excluded from the metrics**
+  (2026-12-05, Phase 3) — `detect_content_rect()` runs ffmpeg's
+  `cropdetect` once per video (measured **0.15–0.47 s**). Measured on real
+  movie sources: **138 px top and bottom = 26 % of the frame height**.
+  ⚠️ Without it, **four criteria are biased**: brightness (the bars are
+  black → the mean is pulled down), the background edge density (no edges
+  in the bars → the density is diluted → cleanliness is inflated), the
+  **shot size** (the denominator is the whole frame → the face looks 26 %
+  smaller than it is) and the composition centre.
+  - ⚠️ **`cropdetect=24:2:0`, not the default `round=16`** — cropdetect
+    rounds the detected size to a multiple of `round`; with 16 a **360-tall
+    video without bars** is reported as 352 → a pointless 8 px crop.
+  - The **output** keeps the bars by default (a UI switch 「裁掉黑边」) —
+    cropping changes the aspect ratio (16:9 → 2.4:1).
+- **Source specs are probed** (2026-12-05, Phase 3) — `probe_video_meta()`
+  reads the container's `start_time`, the pixel aspect ratio, whether the
+  source is **interlaced** and whether it is **HDR**; the ffmpeg filter
+  chain is assembled from that (`yadif` for interlaced, `scale=iw*sar` +
+  `setsar=1` for anamorphic, tone-mapping for HDR).
+  - ⚠️ The HDR tone-map needs `zscale` (libzimg) which the **bundled
+    ffmpeg may not have** → the filter list is probed once and the chain
+    falls back to the built-in `tonemap`, and to nothing at all if that is
+    missing too (a washed-out picture, but **never a crash**).
+  - ✅ **`start_time != 0` does NOT break the frame alignment** (measured):
+    ffmpeg's `-ss` (input option) and the `fps` filter both count from the
+    **start of the file**, so the sampled frame and the frame re-seeked by
+    timestamp are the same one. Asserted in the source-spec script.
 - **Quality metrics run on a 960-wide thumbnail** (2026-12-05) —
   `video_poster.METRIC_WIDTH = 960`. They used to run at the **native
   resolution** (Laplacian + Canny over 8.3 Mpx on 4K = **18.6 ms/frame**, 57 %

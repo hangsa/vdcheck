@@ -25,11 +25,13 @@ OpenCV = Apache 2.0, YuNet = MIT → **可商用**
 from __future__ import annotations
 
 import os
+import json
 import math
 import subprocess
 import sys
 import threading
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -308,6 +310,138 @@ FINE_MIN_FACE_RATIO = 0.05    # 脸高小于画面高的 5% → 升到 640 重�
 FINE_UNSTABLE_PENALTY = 0.10  # 邻域里「跟前后都不像」的帧 (叠影) 的扣分
 FINE_JPEG_QUALITY = 95        # 精筛选中的帧存成 JPEG 的质量 (给海报用)
 
+#: ---------------------------------------------------------------------------
+# 黑边 (letterbox) 处理 (2026-12-05, Phase 3)
+#: ---------------------------------------------------------------------------
+#: ---------------------------------------------------------------------------
+# 源素材的规格 (2026-12-05, Phase 3) —— 决定 ffmpeg 怎么抽帧
+#: ---------------------------------------------------------------------------
+#: HDR 的色彩传输标识 (PQ / HLG) —— 这两种直接转 JPEG 会**发灰**
+HDR_TRANSFERS = ('smpte2084', 'arib-std-b67')
+
+
+@dataclass
+class VideoMeta:
+    """视频的「规格」信息 —— 决定 ffmpeg 抽帧时加什么滤镜 (2026-12-05)。
+
+    实测的 9 段素材: `start_time` 全是 0、都是 progressive、都是 bt709
+    → 这些分支平时**一个都不走**。但真实素材里三种都常见。
+    """
+    start_time: float = 0.0      # 容器的起始时间 (秒) —— 帧对齐要用
+    sar_num: int = 1             # 像素宽高比 (非方形像素的「拉伸」源)
+    sar_den: int = 1
+    interlaced: bool = False     # 隔行 → 要 yadif 去梳齿
+    hdr: bool = False            # HDR → 要 tone-map, 否则发灰
+
+    @property
+    def sar(self) -> float:
+        return float(self.sar_num) / float(self.sar_den or 1)
+
+
+def probe_video_meta(video_path: str) -> VideoMeta:
+    """读视频的规格 (起始时间 / SAR / 隔行 / HDR)。"""
+    meta = VideoMeta()
+    from video_core import no_window_kwargs  # noqa: PLC0415 (惰性: 免得循环导入)
+    try:
+        proc = subprocess.run(
+            ['ffprobe', '-v', 'quiet', '-print_format', 'json',
+             '-show_format', '-show_streams', video_path],
+            capture_output=True, timeout=30, **no_window_kwargs())
+        data = json.loads(proc.stdout)
+    except Exception:                                   # noqa: BLE001
+        return meta
+    fmt = data.get('format') or {}
+    try:
+        meta.start_time = float(fmt.get('start_time', 0.0) or 0.0)
+    except (TypeError, ValueError):
+        meta.start_time = 0.0
+    for st in data.get('streams') or []:
+        if st.get('codec_type') != 'video':
+            continue
+        fo = (st.get('field_order') or '').lower()
+        meta.interlaced = fo in ('tt', 'bb', 'tb', 'bt', 'interlaced')
+        if (st.get('color_transfer') or '').lower() in HDR_TRANSFERS:
+            meta.hdr = True
+        sar = st.get('sample_aspect_ratio') or '1:1'
+        try:
+            num, den = sar.split(':')
+            meta.sar_num, meta.sar_den = int(num), int(den)
+        except (ValueError, AttributeError):
+            pass
+        break
+    return meta
+
+
+@lru_cache(maxsize=1)
+def _ffmpeg_filters() -> frozenset:
+    """这个 ffmpeg **有哪些滤镜** (查一次, 缓存)。
+
+    ⚠️ HDR 调色要用 `zscale`, 它需要 libzimg —— **打包的 ffmpeg 不一定
+    有**。没有就得换个方案, 再没有就干脆不调色 (画面会发灰, 但不会崩)。
+    """
+    try:
+        from video_core import no_window_kwargs  # noqa: PLC0415 (惰性)
+        proc = subprocess.run(
+            [ffmpeg_path(), '-hide_banner', '-filters'],
+            capture_output=True, timeout=30, **no_window_kwargs())
+    except Exception:                                   # noqa: BLE001
+        return frozenset()
+    names = set()
+    for line in proc.stdout.decode('utf-8', 'replace').splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        flags, name = parts[0], parts[1]
+        # 第 1 列是标志位 (T/S/C/.), 第 2 列才是滤镜名
+        # (例: '.S tonemap   V->V   Conversion to/from different dynamic ranges.')
+        if set(flags) <= set('TSC.|'):
+            names.add(name)
+    return frozenset(names)
+
+
+def _hdr_filter() -> str:
+    """HDR → SDR 的滤镜链 (按这个 ffmpeg 支持什么来挑)。"""
+    have = _ffmpeg_filters()
+    if 'zscale' in have:
+        return ('zscale=t=linear:npl=100,format=gbrpf32le,'
+                'zscale=p=bt709,tonemap=tonemap=hable:desat=0,'
+                'zscale=t=bt709:m=bt709:r=tv,format=yuv420p')
+    if 'tonemap' in have:
+        return 'format=gbrpf32le,tonemap=tonemap=hable:desat=0,format=yuv420p'
+    return ''          # 没有调色能力 → 不调 (会发灰, 但不崩)
+
+
+def _sample_filters(sample_fps: float, meta: VideoMeta | None) -> str:
+    """抽帧的滤镜链 —— 按素材规格拼 (2026-12-05)。
+
+    顺序: 隔行去梳齿 → HDR 调色 → 方形像素 → 时间重采样。
+    ⚠️ `fps=…:round=up` **必须最后** (见 `iter_sampled_frames` 的注释)。
+    """
+    parts: list[str] = []
+    if meta is not None:
+        if meta.interlaced:
+            parts.append('yadif')          # 梳齿会污染清晰度和干净度
+        if meta.hdr:
+            _hdr = _hdr_filter()
+            if _hdr:
+                parts.append(_hdr)
+        if abs(meta.sar - 1.0) > 1e-3:
+            # 非方形像素 (拉伸源) → 先按 SAR 拉宽, 再标记为方形像素
+            parts.append(f'scale=iw*{meta.sar:.6f}:ih,setsar=1')
+    parts.append(f'fps={sample_fps}:round=up')
+    return ','.join(parts)
+
+
+#: cropdetect 的参数: limit (多暗算黑边) / round (取整到几倍) / reset
+#: ⚠️ **round=2, 不是默认的 16** —— cropdetect 会把检出的尺寸**取整到
+#:    round 的倍数**: round=16 时, 一个**没有黑边**的 640x360 视频会被
+#:    报成 640x352 (少 8 像素) → 白白裁掉一条边。round=2 就没有这问题。
+BLACKBAR_DETECT = 'cropdetect=24:2:0'
+#: cropdetect 探多少帧 (够找准黑边就行, 不用看完)
+BLACKBAR_PROBE_FRAMES = 200
+#: 检出来的区域至少要占这么大比例才认 (否则当成「没有黑边」)
+BLACKBAR_MIN_RATIO = 0.40
+
 #: 眼睛区域的裁剪 (相对脸框 / 相对眼睛关键点)
 EYE_CROP_W_FRAC = 0.30       # 宽 = 脸宽的 30%
 EYE_CROP_H_FRAC = 0.16       # 高 = 脸高的 16%
@@ -419,6 +553,30 @@ class Face:
         if not self.landmarks or len(self.landmarks) < 2:
             return None
         return self.landmarks[1]
+
+
+@dataclass
+class ContentRect:
+    """**有效画面**区域 (去掉黑边) —— 2026-12-05 (Phase 3)。
+
+    电影/电视剧源常带黑边 (实测: 上下各 140 像素, 占画面高度 **26%**)。
+    ⚠️ 不处理的话, **四个判据全都会偏**:
+
+    - **亮度/对比度**: 黑边把均值拉低 → 亮度分被压
+    - **背景边缘密度**: 黑边里没有边缘 → 密度被稀释 → 干净分被抬高
+    - **景别** (脸高/画面高): 分母是整幅 → **脸显得比实际小 26%**
+    - **构图中心**: 黄金分割点按整幅算 → 黑边不对称时人不在中心
+
+    `w`/`h` 为 0 = 没检测到黑边, 用整幅。
+    """
+    x: int = 0
+    y: int = 0
+    w: int = 0
+    h: int = 0
+
+    @property
+    def valid(self) -> bool:
+        return self.w > 0 and self.h > 0
 
 
 @dataclass
@@ -657,7 +815,8 @@ def profile_score(face: Face | None) -> float:
     return max(a, b)
 
 
-def subject_score(face: Face | None, frame_h: int, n_faces: int) -> float:
+def subject_score(face: Face | None, frame_h: int, n_faces: int,
+                  rect: ContentRect | None = None) -> float:
     """主体性分 (0~1)。
 
     - 没人脸 → 0
@@ -667,10 +826,17 @@ def subject_score(face: Face | None, frame_h: int, n_faces: int) -> float:
     ⚠️ **2026-12-05 改判据**: 原来是「脸框**面积**占比」, 而脸框面积在
     横屏下最多只占画面 42% → 上限够不到、下限把全身打死。现在判**景别**。
     ⚠️ **签名变了**: 去掉了 `frame_w` (面积占比不再需要它)。
+
+    ⚠️ **`rect` = 有效画面区域** (2026-12-05, Phase 3): 景别的分母要用
+    **有效画面高度** —— 有黑边时脸其实占画面的 26% 那么多, 按整幅算会
+    **低估 26%** (把胸像误判成远景)。
     """
     if face is None or frame_h <= 0:
         return 0.0
-    shot = shot_score(face.h / float(frame_h))
+    content_h = rect.h if (rect is not None and rect.valid) else frame_h
+    if content_h <= 0:
+        content_h = frame_h
+    shot = shot_score(face.h / float(content_h))
     if n_faces <= 0:
         count_part = 0.0
     elif n_faces <= 2:
@@ -681,7 +847,8 @@ def subject_score(face: Face | None, frame_h: int, n_faces: int) -> float:
 
 
 def frame_score(fs: FrameScore, frame_w: int, frame_h: int,
-                portrait: bool = False, duration_norm: float = 0.0) -> float:
+                portrait: bool = False, duration_norm: float = 0.0,
+                rect: ContentRect | None = None) -> float:
     """给一帧打总分。
 
     权重见 `SCORE_WEIGHTS` (主体性 0.30 / 清晰度 0.20 / 构图 0.15 /
@@ -697,9 +864,15 @@ def frame_score(fs: FrameScore, frame_w: int, frame_h: int,
     """
     if fs.subject is None:
         return 0.0
-    cx_ratio = fs.subject.cx / frame_w if frame_w else 0.5
-    cy_ratio = fs.subject.cy / frame_h if frame_h else 0.5
-    sub = subject_score(fs.subject, frame_h, fs.n_faces)
+    # ⚠️ **构图中心按「有效画面」算** (2026-12-05, Phase 3) —— 有黑边时,
+    #    整幅的中心不是画面的中心 (黑边不对称时人看着是偏的)。
+    if rect is not None and rect.valid:
+        cx_ratio = (fs.subject.cx - rect.x) / float(rect.w)
+        cy_ratio = (fs.subject.cy - rect.y) / float(rect.h)
+    else:
+        cx_ratio = fs.subject.cx / frame_w if frame_w else 0.5
+        cy_ratio = fs.subject.cy / frame_h if frame_h else 0.5
+    sub = subject_score(fs.subject, frame_h, fs.n_faces, rect)
     comp = composition_score(cx_ratio, cy_ratio, portrait)
     sharp = sharpness_score(fs.sharpness)
     bright = brightness_score(fs.brightness)
@@ -1373,7 +1546,7 @@ def exclude_closed_eye_frames(frames: list[FrameScore]
     return kept if kept else list(frames)
 
 
-def frame_metrics(cv2, bgr, faces: list[Face]
+def frame_metrics(cv2, bgr, faces: list[Face], rect: ContentRect | None = None
                   ) -> tuple[float, float, float, float, float]:
     """一帧的质量指标 —— **在 `METRIC_WIDTH` 宽的缩略图上算** (2026-12-05)。
 
@@ -1387,9 +1560,20 @@ def frame_metrics(cv2, bgr, faces: list[Face]
 
     「字幕分」也在**这张缩略图**上算 —— 不额外缩放一遍 (缩放 4K → 960
     要 2~3 ms, 白做一遍就白花 2~3 ms)。
+
+    ⚠️ **`rect` = 有效画面区域 (2026-12-05, Phase 3)**: 有黑边时,
+    **所有指标都按「有效画面」算** —— 黑边里没有边缘 (密度被稀释)、
+    又是纯黑 (亮度被拉低) → 不裁掉的话四个判据全偏。
     """
     h, w = bgr.shape[:2]
-    img = _metric_thumbnail(bgr)
+    sub = bgr
+    if rect is not None and rect.valid:
+        sub = bgr[rect.y:rect.y + rect.h, rect.x:rect.x + rect.w]
+        # 主体框挪到 sub 的坐标系
+        faces = [Face(f.x - rect.x, f.y - rect.y, f.w, f.h, f.score,
+                      f.landmarks) for f in faces]
+        h, w = sub.shape[:2]
+    img = _metric_thumbnail(sub)
     sx = 1.0                      # 原图 → 缩略图 的横坐标缩放比
     if w > METRIC_WIDTH:
         sx = METRIC_WIDTH / float(w)
@@ -1454,7 +1638,8 @@ def ffmpeg_path() -> str:
 
 def iter_sampled_frames(video_path: str, sample_fps: float = 2.0,
                         start_seconds: float = 0.0,
-                        span_seconds: float | None = None):
+                        span_seconds: float | None = None,
+                        meta: VideoMeta | None = None):
     """按 `sample_fps` 采样, 逐帧 yield (BGR ndarray, **绝对**时间戳秒)。
 
     用 ffmpeg 的 `-vf fps=N` —— 它在**解码时就丢帧**, 比「解全片再丢」
@@ -1494,7 +1679,7 @@ def iter_sampled_frames(video_path: str, sample_fps: float = 2.0,
         # 该时刻**之前**的帧。两者对不上 → **分析和出图的不是同一帧**
         # (海报比被评分的那一帧早 0.4 秒, 快剪处就是另一个镜头)。
         # `round=up` 让采样挑的帧正好等于按同一时间戳 seek 出来的帧 ✓
-        '-vf', f'fps={sample_fps}:round=up',
+        '-vf', _sample_filters(sample_fps, meta),
         '-f', 'image2pipe', '-vcodec', 'mjpeg', '-',
     ]
     # ⚠️ **Windows 上要藏起控制台窗口** (2026-12-05): 不藏的话, 每分析
@@ -1549,7 +1734,8 @@ def iter_sampled_frames(video_path: str, sample_fps: float = 2.0,
 
 def iter_window_frames(video_path: str, center_seconds: float,
                         span: float = FINE_SPAN_SECONDS,
-                        fps: float = FINE_FPS):
+                        fps: float = FINE_FPS,
+                        meta: VideoMeta | None = None):
     """抽 `center ± span` 的窗口, **原始分辨率**, 逐帧 yield (时间戳, 帧)。
 
     ⚠️ **必须原分辨率** —— 实测: 睁度判据在 960 宽缩略图上与原图
@@ -1568,7 +1754,7 @@ def iter_window_frames(video_path: str, center_seconds: float,
     cmd = [ffmpeg_path(), '-v', 'quiet',
            '-ss', f'{start:.3f}', '-t', f'{2 * span:.3f}',
            '-i', video_path,
-           '-vf', f'fps={fps}:round=up',
+           '-vf', _sample_filters(fps, meta),
            '-f', 'image2pipe', '-vcodec', 'mjpeg', '-']
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
                             stderr=subprocess.DEVNULL,
@@ -1618,6 +1804,75 @@ def _encode_jpeg(img) -> bytes | None:
     return bytes(buf) if ok else None
 
 
+def detect_content_rect(video_path: str) -> ContentRect | None:
+    """量出**有效画面**区域 (去掉黑边) —— 2026-12-05 (Phase 3)。
+
+    用 ffmpeg 的 `cropdetect` 滤镜: 它扫前 N 帧, 找出比周围暗很多的
+    横/竖条带。
+
+    实测:
+    - 带黑边的电影源 → `crop=1920:800:0:140` (上下各 140 像素, 占 26%)
+    - 普通 16:9 → `1920:1072:0:4` (4 像素, 可忽略)
+    - 竖屏 9:16 → `1072:1920:4:0` (左右各 4 像素)
+
+    ⚠️ **宁可漏判也不要误判** —— 检出来的区域小于画面的 40% 就当「没有
+    黑边」(暗场景容易被 cropdetect 误判成一大片黑)。
+
+    成本: 实测 0.27 秒 / 300 帧 (1080p) → 每个视频多花约 0.2 秒。
+    """
+    cmd = [ffmpeg_path(), '-v', 'info', '-i', video_path,
+           '-vf', BLACKBAR_DETECT, '-frames:v', str(BLACKBAR_PROBE_FRAMES),
+           '-f', 'null', '-']
+    # ⚠️ **Windows 上别弹控制台窗口** (跟别的 ffmpeg 调用一个规矩)
+    from video_core import no_window_kwargs  # noqa: PLC0415 (惰性: 免得循环导入)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, timeout=120,
+                              **no_window_kwargs())
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    text = proc.stderr.decode('utf-8', 'replace')
+    # 取**最后一个** crop= (前面的探测还在收敛)
+    rect = None
+    for line in text.splitlines():
+        i = line.rfind('crop=')
+        if i < 0:
+            continue
+        parts = line[i + 5:].split(':')
+        if len(parts) != 4:
+            continue
+        try:
+            cw, ch, cx, cy = (int(p) for p in parts)
+        except ValueError:
+            continue
+        rect = (cx, cy, cw, ch)
+    if rect is None:
+        return None
+    cx, cy, cw, ch = rect
+    # 画面尺寸 (用来做合理性检查)
+    try:
+        probe = subprocess.run(
+            ['ffprobe', '-v', 'quiet', '-print_format', 'json',
+             '-show_streams', video_path], capture_output=True, timeout=30,
+            **no_window_kwargs())
+        streams = json.loads(probe.stdout)['streams']
+        vw = int(streams[0].get('width', 0))
+        vh = int(streams[0].get('height', 0))
+    except Exception:                                   # noqa: BLE001
+        return None
+    if vw <= 0 or vh <= 0:
+        return None
+    if cw < vw * BLACKBAR_MIN_RATIO or ch < vh * BLACKBAR_MIN_RATIO:
+        return None                # 太小 → 当作没有黑边
+    if cw >= vw and ch >= vh:
+        return None                # 整幅 → 没有黑边
+    # ⚠️ **只裁掉一点点的不算** (2026-12-05) —— 普通素材 cropdetect 也会
+    #    报 4 像素的边 (实测 16:9 → 1920:1072:0:4), 裁掉它没有意义,
+    #    反而让每个视频都白跑一遍指标。
+    if (vw - cw) < vw * 0.01 and (vh - ch) < vh * 0.01:
+        return None
+    return ContentRect(x=cx, y=cy, w=cw, h=ch)
+
+
 def _metric_thumbnail(frame):
     """质量指标用的缩略图 (宽 `METRIC_WIDTH`)。"""
     h, w = frame.shape[:2]
@@ -1630,7 +1885,8 @@ def _metric_thumbnail(frame):
 def analyse_frame(cv2, frame, index: int, timestamp: float,
                   frame_w: int, frame_h: int, portrait: bool,
                   duration_norm: float = 0.0,
-                  detect_size: int | None = None):
+                  detect_size: int | None = None,
+                  rect: ContentRect | None = None):
     """把一帧算成一个 `FrameScore` (检测 + 质量指标 + 睁度 + 打分)。
 
     粗筛和精筛**共用**这一个函数 → 两边的判据一定一致。
@@ -1649,9 +1905,13 @@ def analyse_frame(cv2, frame, index: int, timestamp: float,
     if not faces:
         # ⚠️ **字幕分跟有没有脸无关** → 照样算 (2026-12-05)。否则一张
         #    没检到脸的帧会被当成「干净」, 兜底逻辑就判错了。
-        fs.subtitle = subtitle_score(cv2, _metric_thumbnail(frame))
+        _sub_img = frame
+        if rect is not None and rect.valid:
+            _sub_img = frame[rect.y:rect.y + rect.h, rect.x:rect.x + rect.w]
+        fs.subtitle = subtitle_score(cv2, _metric_thumbnail(_sub_img))
         return fs
-    sharp, bright, contrast, clutter, sub = frame_metrics(cv2, frame, faces)
+    sharp, bright, contrast, clutter, sub = frame_metrics(cv2, frame, faces,
+                                                          rect)
     fs.sharpness = sharp
     fs.brightness = bright
     fs.contrast = contrast
@@ -1662,14 +1922,15 @@ def analyse_frame(cv2, frame, index: int, timestamp: float,
     # 几个像素, 量不出来)
     fs.eye_openness = measure_eye_openness(cv2, frame, fs.subject)
     fs.score = frame_score(fs, frame_w, frame_h, portrait=portrait,
-                           duration_norm=duration_norm)
+                           duration_norm=duration_norm, rect=rect)
     return fs
 
 
 def _pick_best_in_window(frames: list, exclude_subtitles: bool,
                           exclude_closed_eyes: bool,
                           frame_w: int, frame_h: int, portrait: bool,
-                          duration_norm: float):
+                          duration_norm: float,
+                          rect: ContentRect | None = None):
     """从邻域的若干帧里挑出**最好的一帧** (精筛阶段的核心)。
 
     ⚠️ **排除在这一层做**, 而不是粗筛那一层 —— 粗筛只有 1 帧/秒,
@@ -1683,7 +1944,7 @@ def _pick_best_in_window(frames: list, exclude_subtitles: bool,
     if not frames:
         return None, None
     scored = [(analyse_frame(cv2, img, i, ts, frame_w, frame_h, portrait,
-                             duration_norm), img)
+                             duration_norm, rect=rect), img)
               for i, (ts, img) in enumerate(frames)]
 
     pool = scored
@@ -1711,7 +1972,8 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
                  exclude_subtitles: bool = False,
                  exclude_closed_eyes: bool = False,
                  fine: bool = True,
-                 stage_cb=None
+                 stage_cb=None,
+                 crop_blackbars: bool = False
                  ) -> tuple[list[FrameScore], list[Track], int, int]:
     """分析一个视频 → (候选帧, 轨迹, 画面宽, 画面高)。
 
@@ -1762,7 +2024,18 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
     portrait = False
     raw_by_index: dict[int, tuple] = {}
 
-    frames_iter = iter_sampled_frames(video_path, sample_fps, start, span)
+    # ⚠️ **源素材规格** (2026-12-05, Phase 3) —— 隔行要 yadif、非方形像素
+    #    要拉宽、HDR 要调色。实测的 9 段素材都是普通的 progressive/bt709,
+    #    所以这些分支平时**一个都不走**。
+    _meta = probe_video_meta(video_path)
+
+    # ⚠️ **黑边 (有效画面区域) —— 每个视频量一次** (2026-12-05, Phase 3)。
+    #    实测: 带黑边的电影源 → 上下各 140 像素 (占画面高 26%)。
+    #    不裁掉的话 **亮度/对比度/边缘密度/景别/构图中心** 五个判据全偏。
+    _rect = detect_content_rect(video_path)
+
+    frames_iter = iter_sampled_frames(video_path, sample_fps, start, span,
+                                      meta=_meta)
     try:
         for index, ts, frame in frames_iter:
             # 每 32 帧查一次取消 —— 延迟 ~0.1 秒 (4K), 「停止」立刻响应
@@ -1787,7 +2060,7 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
                             scene_corr=corr, frame_w=frame_w)
             if faces:
                 sharp, bright, contrast, clutter, sub = frame_metrics(
-                    cv2, frame, faces)
+                    cv2, frame, faces, _rect)
                 fs.sharpness = sharp
                 fs.brightness = bright
                 fs.contrast = contrast
@@ -1825,7 +2098,8 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
     norms = duration_norm(usable, tracks)
     for s in usable:
         s.score = frame_score(s, frame_w, frame_h, portrait=portrait,
-                              duration_norm=norms.get(s.index, 0.0))
+                              duration_norm=norms.get(s.index, 0.0),
+                              rect=_rect)
 
     # ⚠️ **闭眼的判定要等轨迹建好** (2026-12-05): 要用「此人自己的睁度
     #    90 分位」做归一化, 否则天生小眼睛的人会被天天误拒。
@@ -1855,11 +2129,11 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
         if cancel_event is not None and cancel_event.is_set():
             raise AnalysisCancelled()
         _norm = norms.get(c.index, 0.0)
-        _win = list(iter_window_frames(video_path, c.timestamp))
+        _win = list(iter_window_frames(video_path, c.timestamp, meta=_meta))
         best, best_img = _pick_best_in_window(_win, exclude_subtitles,
                                               exclude_closed_eyes,
                                               frame_w, frame_h, portrait,
-                                              _norm)
+                                              _norm, rect=_rect)
         if best is None:
             continue
         # ⚠️ **索引沿用粗筛候选的** —— 精筛帧在窗口里的位置跟全局采样
@@ -1869,6 +2143,12 @@ def analyze_video(video_path: str, sample_fps: float = 2.0,
         best.duration_norm = _norm
         # ⚠️ **把选中的那一帧存成 JPEG** —— 出图时**直接写盘**, 不用再按
         #    时间戳 re-seek 抽一遍 (那样抽出来的可能不是被评分的那一帧)。
+        if crop_blackbars and _rect is not None and _rect.valid:
+            # ⚠️ **出图裁掉黑边** (2026-12-05, 界面开关, **默认关**) ——
+            #    裁了画面比例会变 (16:9 的电影源 → 2.4:1), 有人喜欢
+            #    保留黑边, 有人不要 → 交给用户选。
+            best_img = best_img[_rect.y:_rect.y + _rect.h,
+                               _rect.x:_rect.x + _rect.w]
         best.jpeg = _encode_jpeg(best_img)
         refined.append(best)
 
