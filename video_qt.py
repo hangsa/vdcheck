@@ -1678,8 +1678,9 @@ class PosterPanel(QWidget):
     切换模式不用重新选文件。用户在两种模式之间可以来回切。
 
     面板内容:
-      · 一行: 每视频最多几张 + 采样间隔 + 输出地址
-      · 中间: 预览区 (每个视频一行, 最多 3 张缩略图)
+      · 一行: 出图数 + 粗筛采样 + 排除字幕/闭眼/黑边
+      · 一行: 海报地址
+      · 中间: 预览区 (每个视频一行, 最多 5 张缩略图)
       · 底部: 状态行 + 进度条 (复用弹窗的)
     """
 
@@ -1709,6 +1710,13 @@ class PosterPanel(QWidget):
         self._queue: queue.Queue = queue.Queue(maxsize=20)
         self._thread = None
         self._preview_labels: list[QLabel] = []
+        #: **上一次跑的时候用的那套参数** (2026-12-06) —— 参数改了不当即
+        #: 生效, 拿它跟当前值比就知道「有没有待生效的改动」。
+        #: None = 还没跑过。
+        self._applied: tuple | None = None
+        #: 上一次跑出来的**每视频张数** —— 预览格数跟着它走, 不是跟着旋钮
+        #: 走 (改了旋钮但没重跑 → 预览区还是上次的样儿)。
+        self._applied_limit: int | None = None
 
         self._build()
 
@@ -1717,11 +1725,19 @@ class PosterPanel(QWidget):
         root.setContentsMargins(0, 0, 0, 0)
 
         # === 第一行: 参数 ===
+        # ⚠️ **参数改了不当即生效** (2026-12-06 用户要求) —— 改完要重新点
+        #    「开始精选」才生效。所以每次改完都会:
+        #    · 弹一个「参数已更改」的提示 (面板里 + 状态行)
+        #    · 预览区**恢复成上一次跑出来的样子** (格数跟着上次的结果走,
+        #      不是跟着旋钮走) —— 否则「改一下就少了两张海报」看着像出 bug
         row = QHBoxLayout()
-        row.addWidget(QLabel('每视频最多'))
+        row.addWidget(QLabel('出图数'))
         self.limit_spin = QSpinBox()
         self.limit_spin.setRange(1, 5)
         self.limit_spin.setValue(3)
+        self.limit_spin.setToolTip(
+            '每个视频最多出几张海报 (1~5)。\n'
+            '⚠️ **改了不会当即生效** —— 要重新点「开始精选」才生效。')
         row.addWidget(self.limit_spin)
         row.addWidget(QLabel('张'))
 
@@ -1736,7 +1752,8 @@ class PosterPanel(QWidget):
             '**粗筛**阶段每秒采样几帧 —— 越高越不容易漏掉好画面, 但越慢。\n'
             '1 帧/秒 对绝大多数视频够用 (只抽视频的中间 70%)。\n'
             '候选出来之后还会在候选附近**加密重采样** (固定 8 帧/秒), '
-            '所以这里不用调太高。')
+            '所以这里不用调太高。\n'
+            '⚠️ **改了不会当即生效** —— 要重新点「开始精选」才生效。')
         row.addWidget(self.sample_spin)
 
         row.addSpacing(15)
@@ -1749,7 +1766,8 @@ class PosterPanel(QWidget):
         self.subtitle_check.setChecked(True)
         self.subtitle_check.setToolTip(
             '不要挑带字幕 (烧录在画面里的字) 的画面。\n'
-            '勾上 = 明显有字幕的直接跳过; 不勾 = 只在打分时扣分。')
+            '勾上 = 明显有字幕的直接跳过; 不勾 = 只在打分时扣分。\n'
+            '⚠️ **改了不会当即生效** —— 要重新点「开始精选」才生效。')
         row.addWidget(self.subtitle_check)
 
         row.addSpacing(15)
@@ -1759,7 +1777,8 @@ class PosterPanel(QWidget):
         self.closed_eye_check.setChecked(True)
         self.closed_eye_check.setToolTip(
             '不要挑画面里的人全都闭着眼的画面。\n'
-            '闭一只眼的不算 (另一只还睁着)。')
+            '闭一只眼的不算 (另一只还睁着)。\n'
+            '⚠️ **改了不会当即生效** —— 要重新点「开始精选」才生效。')
         row.addWidget(self.closed_eye_check)
 
         row.addSpacing(15)
@@ -1773,17 +1792,34 @@ class PosterPanel(QWidget):
         self.blackbar_check.setToolTip(
             '出图时把画面四周的黑边裁掉。\n'
             '⚠️ 裁了画面比例会变 (16:9 的电影源 → 2.4:1)。\n'
-            '不管勾不勾, 选图时都按「有效画面」算。')
+            '不管勾不勾, 选图时都按「有效画面」算。\n'
+            '⚠️ **改了不会当即生效** —— 要重新点「开始精选」才生效。')
         row.addWidget(self.blackbar_check)
 
         row.addSpacing(15)
-        row.addWidget(QLabel('输出地址:'))
+        # 「参数已更改」的提示 (2026-12-06) —— 参数改了不当即生效,
+        # 得让用户知道「要重新点开始精选」。
+        self._pending_hint = QLabel('参数已更改 —— 重新点「开始精选」生效')
+        self._pending_hint.setStyleSheet('color: #E67E22;')
+        self._pending_hint.setVisible(False)
+        row.addWidget(self._pending_hint)
+        row.addStretch(1)
+        root.addLayout(row)
+
+        # === 第二行: 海报地址 ===
+        # ⚠️ **单独一行** (2026-12-06 用户要求) —— 原来跟参数挤在同一行,
+        #    路径框被压得很窄。
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel('海报地址:'))
         self.output_edit = QLineEdit(self._output_dir)
-        row.addWidget(self.output_edit, 1)
+        self.output_edit.setToolTip(
+            '海报输出目录 —— 只有点「开始精选」时才建这个目录。\n'
+            '⚠️ **改了不会当即生效** —— 要重新点「开始精选」才生效。')
+        row2.addWidget(self.output_edit, 1)
         self.browse_btn = QPushButton('浏览')
         self.browse_btn.clicked.connect(self._browse_output_dir)
-        row.addWidget(self.browse_btn)
-        root.addLayout(row)
+        row2.addWidget(self.browse_btn)
+        root.addLayout(row2)
 
         # === 中间: 预览区 ===
         self.preview_box = QVBoxLayout()
@@ -1808,10 +1844,63 @@ class PosterPanel(QWidget):
             self._preview_labels.append([])
             self.preview_box.addLayout(line)
         self.preview_box.addStretch(1)
-        # 预览格的数量**跟着「每视频最多」走** (2026-12-04) —— 以前固定
+        # 预览格的数量**跟着「出图数」走** (2026-12-04) —— 以前固定
         # 3 格, 但那个参数允许到 5 → 第 4/5 张写到磁盘却看不见、点不到。
-        self._set_slot_count(self.limit_spin.value())
-        self.limit_spin.valueChanged.connect(self._set_slot_count)
+        # ⚠️ 但跟的是「**上次跑出来的**出图数」, 不是旋钮当前值 (2026-12-06):
+        #    参数改了不当即生效 → 旋钮变了但还没重跑时, 预览区应该还是
+        #    上次的样子 (否则「改一下就少了两张」看着像出 bug)。
+        self._refresh_slots()
+        # ⚠️ **每一个参数都接到同一个槽上** —— 改任何一个都要提示
+        #    「要重新点开始精选才生效」。
+        self.limit_spin.valueChanged.connect(self._on_setting_changed)
+        self.sample_spin.valueChanged.connect(self._on_setting_changed)
+        self.subtitle_check.toggled.connect(self._on_setting_changed)
+        self.closed_eye_check.toggled.connect(self._on_setting_changed)
+        self.blackbar_check.toggled.connect(self._on_setting_changed)
+        self.output_edit.textChanged.connect(self._on_setting_changed)
+
+    # ---- 参数: 「改了要重新点开始精选才生效」 ----
+
+    def _current_settings(self) -> tuple:
+        """当前旋钮/勾选框上的值 (用来跟「上次跑的」比)。"""
+        return (self.limit_spin.value(),
+                round(self.sample_spin.value(), 4),
+                self.subtitle_check.isChecked(),
+                self.closed_eye_check.isChecked(),
+                self.blackbar_check.isChecked(),
+                self.output_edit.text().strip())
+
+    def _on_setting_changed(self, *_args) -> None:
+        """任何一个参数变了 → 提示「要重新点开始精选才生效」。
+
+        ⚠️ **不当即生效** (2026-12-06 用户要求): 改参数**只是改了下一次的
+        配方**, 现在的结果/预览**一动不动** —— 要重新点「开始精选」才生效。
+        """
+        # 预览格回到「上次跑出来的」那个数 (没跑过就跟着旋钮)
+        self._refresh_slots()
+        self._update_pending_hint()
+
+    def _update_pending_hint(self) -> None:
+        """显示/隐藏「参数已更改」的提示, 并通知状态行。"""
+        if self._applied is None:
+            pending = False
+        else:
+            pending = self._current_settings() != self._applied
+        try:
+            self._pending_hint.setVisible(pending)
+        except RuntimeError:
+            return                      # 面板已经被关掉了
+        if self._dialog is not None:
+            try:
+                self._dialog._on_poster_pending(pending)
+            except (AttributeError, RuntimeError):
+                pass
+
+    def _refresh_slots(self) -> None:
+        """按「当前该显示几个格子」重排预览区。"""
+        count = (self._applied_limit if self._applied_limit is not None
+                 else self.limit_spin.value())
+        self._set_slot_count(count)
 
     def _make_slot(self, row: int, slot: int) -> QLabel:
         """造一个预览格 (缩略图 + 点击放大)。"""
@@ -1882,6 +1971,13 @@ class PosterPanel(QWidget):
         self._cancel.clear()
         self._state = 'running'
         self._queue = queue.Queue(maxsize=20)
+        # ⚠️ **这一套参数就是「本次生效」的那一套** (2026-12-06) ——
+        #    记下来, 之后旋钮一改就能算出「有没有待生效的改动」。
+        #    预览格数也按它重排 (格数 = 上次跑出来的张数)。
+        self._applied = self._current_settings()
+        self._applied_limit = self.limit_spin.value()
+        self._refresh_slots()
+        self._update_pending_hint()
         # ⚠️ **轮询定时器得自己开** (2026-12-05 修): 它是**弹窗**的, 由
         #    定点截图那条路 (`_start_snap`) 和「查看已有截图」那条路
         #    (`_on_view_existing`) 负责 start/stop —— 人物海报这条路
@@ -2142,6 +2238,7 @@ class SnapshotDialog(QDialog):
         self._poster_current = ''        # 当前在处理的视频名
         self._poster_stage = ''          # 当前阶段 (分析 / 选片 / 出图)
         self._poster_stopping = False    # 用户点了「停止」→ 状态行别再跳
+        self._poster_pending = False     # 参数改了但还没重跑 (2026-12-06)
 
         self.setWindowTitle('定点截图')
         self.setModal(True)
@@ -2336,7 +2433,11 @@ class SnapshotDialog(QDialog):
         self.action_btn.setVisible(False)
         self.poster_action_btn.setVisible(True)
         self._tp_container.setVisible(False)
-        self.status_label.setText('就绪 — 点「开始精选」开始')
+        # ⚠️ 参数改了还没重跑 → 状态行要说清楚 (2026-12-06)
+        if self._poster_pending:
+            self.status_label.setText('参数已更改 —— 重新点「开始精选」生效')
+        else:
+            self.status_label.setText('就绪 — 点「开始精选」开始')
         self.progress.setRange(0, max(len(self._files), 1))
 
     def _on_poster_action(self) -> None:
@@ -2353,7 +2454,7 @@ class SnapshotDialog(QDialog):
             return
         out_dir = panel.output_edit.text().strip()
         if not out_dir:
-            QMessageBox.warning(self, '缺少输出地址', '请先选一个输出目录。')
+            QMessageBox.warning(self, '缺少海报地址', '请先选一个输出目录。')
             return
         if panel.start(out_dir):
             self._poster_done = 0
@@ -2374,10 +2475,31 @@ class SnapshotDialog(QDialog):
         if self._poster_stopping:
             self.status_label.setText('正在停止…')
             return
+        # ⚠️ **参数改了但还没重跑** (2026-12-06) —— 参数**不当即生效**,
+        #    要重新点「开始精选」。状态行得说清楚, 否则用户以为改了没用。
+        if self._poster_pending and self._poster_mode == 'poster' \
+                and self._poster_idle():
+            self.status_label.setText('参数已更改 —— 重新点「开始精选」生效')
+            return
         text = f'正在精选 {self._poster_done}/{self._poster_total}'
         if self._poster_current:
             text += f' ({self._poster_current} · {self._poster_stage})'
         self.status_label.setText(text)
+
+    def _poster_idle(self) -> bool:
+        """海报面板现在没在跑 (空闲 / 刚跑完)。"""
+        panel = self._poster_panel
+        return panel is None or panel._state != 'running'
+
+    def _on_poster_pending(self, pending: bool) -> None:
+        """面板报告「参数改了, 还没重跑」。
+
+        ⚠️ **参数改了不当即生效** (2026-12-06 用户要求) —— 改旋钮只是改
+        了下一次的配方, 现在跑出来的结果和预览**一动不动**, 要重新点
+        「开始精选」才生效。状态行和面板里都要提示, 否则用户以为改了没用。
+        """
+        self._poster_pending = bool(pending)
+        self._update_poster_status()
 
     def _on_poster_stage(self, name: str, stage: str, done: int) -> None:
         """worker 报「现在在处理 {name} 的 {stage} 阶段」。"""

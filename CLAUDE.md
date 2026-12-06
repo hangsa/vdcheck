@@ -737,13 +737,27 @@ video, **original resolution**.
     ffmpeg dies on EPIPE; `proc.wait(timeout=10)` then `kill()` as a backstop.
   - A broken file now raises `RuntimeError('ffmpeg 读取失败 (返回码 N)')`
     instead of silently yielding zero frames.
-- **Preview slots follow 「每视频最多」** (2026-12-04) — the slot count used to
+- **Preview slots follow 「出图数」** (2026-12-04) — the slot count used to
   be **hard-coded to 3** while the spin box allowed 1–5 → the 4th/5th poster
   landed on disk but was **invisible and unclickable**. `_set_slot_count()`
   now adds/removes the `QLabel`s (and the layout entries) to match.
+  - ⚠️ **They follow the LAST RUN's 出图数, not the spin box** (2026-12-06) —
+    the parameters **don't take effect immediately** (see below), so the
+    preview must keep showing what was actually produced. Before the first
+    run there is nothing to show → the spin box value is used.
   - The two spin boxes are **disabled while running** — the worker captured
     their values at start, so changing them mid-run would desync the display
     from what was actually produced.
+- **Poster parameters DON'T take effect immediately** (2026-12-06, user
+  request) — 出图数 / 粗筛采样 / 排除字幕 / 排除闭眼 / 裁掉黑边 / 海报地址
+  are **pending** until 「开始精选」 is pressed again. `PosterPanel` keeps
+  `_applied` (the tuple used by the last run) and compares it with the
+  current values; a difference shows an orange 「参数已更改」 label **and**
+  puts the same sentence in the status line. Reverting a value clears the
+  hint. ⚠️ The **preview area must not move** while a change is pending —
+  that is why the slot count follows `_applied_limit`, not the spin box.
+- **The poster panel is two rows** (2026-12-06) — row 1 = the parameters,
+  row 2 = 「海报地址」 (it used to share row 1, which squeezed the path box).
 - **Default output dir is a SIBLING of `snapshot`** (2026-12-04) — the code
   stripped **two** path components instead of one → the poster dir landed one
   level **above** the scanned folder. `strip_last_component()` (in `video_qt`)
