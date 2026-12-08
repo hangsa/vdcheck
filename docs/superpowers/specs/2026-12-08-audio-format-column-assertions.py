@@ -263,12 +263,12 @@ check("音频格式列 'pcm_s16le / ipcm' 不被截断",
       _got2 == 'pcm_s16le / ipcm', f'got={_got2!r}')
 
 # ---------------------------------------------------------------------------
-section('6. 着色: 音频格式列**不参与**不达标着色 (跟规格列一样)')
+section('6. 着色: 不达标行只有「出问题的那几列」标红')
 # ---------------------------------------------------------------------------
 from video_core import _cell_fg, FG_FAIL  # noqa: E402
 failing = mk(is_passing=False, bitrate_kbps=1000.0,
              audio_codec_tag='ipcm')
-check('不达标行: 音频格式列不标红',
+check('不达标行: 音频格式列不标红 (没有 ipcm 标签时)',
       _cell_fg(failing, 'audio_format') is None,
       f"got={_cell_fg(failing, 'audio_format')!r}")
 check('不达标行: 规格列也不标红',
@@ -277,6 +277,80 @@ check('不达标行: 规格列也不标红',
 check('不达标行: title 列标红 (对照组)',
       _cell_fg(failing, 'title') == FG_FAIL,
       f"got={_cell_fg(failing, 'title')!r}")
+
+# ---------------------------------------------------------------------------
+section('7. ipcm → 音频格式列标红 + 结果不达标 (2026-12-08 用户要求)')
+# ---------------------------------------------------------------------------
+# 规则: 音频的**原始** codec_tag_string 是 'ipcm' (ISO/IEC 23003-5 的通用
+# 整数 PCM 标签 = 未压缩音轨) → ①「音频格式」列标红 ②结果判不达标。
+# ⚠️ 判据用**原始值** —— TS 上原始值是 '[15][0][0][0]', 加工后是 '15-2',
+# **不**算 ipcm。
+
+# --- _cell_fg: 只有「出问题的那一列」红, 其余保持默认色 ---
+ipcm_info = mk(is_passing=False, bitrate_kbps=40000.0,
+                audio_codec='pcm_s16le', audio_codec_tag='ipcm',
+                audio_codec_tag_raw='ipcm')
+check('ipcm: 音频格式列标红',
+      _cell_fg(ipcm_info, 'audio_format') == FG_FAIL,
+      f"got={_cell_fg(ipcm_info, 'audio_format')!r}")
+check('ipcm: title 列标红',
+      _cell_fg(ipcm_info, 'title') == FG_FAIL,
+      f"got={_cell_fg(ipcm_info, 'title')!r}")
+check('ipcm: result 列标红',
+      _cell_fg(ipcm_info, 'result') == FG_FAIL,
+      f"got={_cell_fg(ipcm_info, 'result')!r}")
+check('ipcm: 码率达标 → bitrate 列**不**标红',
+      _cell_fg(ipcm_info, 'bitrate') is None,
+      f"got={_cell_fg(ipcm_info, 'bitrate')!r}")
+check('ipcm: 采样率达标 → audio_sample_rate 列**不**标红',
+      _cell_fg(ipcm_info, 'audio_sample_rate') is None,
+      f"got={_cell_fg(ipcm_info, 'audio_sample_rate')!r}")
+check('ipcm: 规格列不标红',
+      _cell_fg(ipcm_info, 'spec') is None,
+      f"got={_cell_fg(ipcm_info, 'spec')!r}")
+
+# --- 表格里真的红 / 真的写着「不达标」---
+_mi = VideoTableModel(VIDEO_COLUMNS)
+_mi.append_result(ipcm_info)
+_app.processEvents()
+_fg = _mi.data(_mi.index(0, col_of('audio_format')), Qt.ForegroundRole)
+check('表格: 音频格式格的前景色是红的',
+      _fg is not None and _fg.color().name().lower() == '#dc143c',
+      f'got={_fg}')
+check('表格: 结果格写着「不达标」',
+      _mi.data(_mi.index(0, col_of('result')), Qt.DisplayRole) == '不达标',
+      f"got={_mi.data(_mi.index(0, col_of('result')), Qt.DisplayRole)!r}")
+
+# --- parse_video_info: 码率/采样率都达标, 只因为 ipcm 就不达标 ---
+# ⚠️ 视频流必须带 bit_rate (否则码率 0, 到不了 ipcm 那条判据)。
+_video_ok = dict(_video, bit_rate='40000000')
+_vi_ipcm = parse_video_info(
+    _probe([_video_ok, {'codec_type': 'audio', 'codec_name': 'pcm_s16le',
+                        'channels': 2, 'sample_rate': '48000',
+                        'codec_tag': '0x6970636d', 'codec_tag_string': 'ipcm'}],
+           {'format_name': 'mov,mp4,m4a'}),
+    '/x/a.mov', '/x', 30000.0, 48.0)
+check('ipcm: 即使码率/采样率都达标, is_passing 也是 False',
+      _vi_ipcm.is_passing is False, f'got={_vi_ipcm.is_passing!r}')
+check('ipcm: 原始标签存下来了',
+      _vi_ipcm.audio_codec_tag_raw == 'ipcm',
+      f'got={_vi_ipcm.audio_codec_tag_raw!r}')
+check('ipcm: 显示用的标签是 "ipcm" (真的 FourCC → 原样)',
+      _vi_ipcm.audio_codec_tag == 'ipcm', f'got={_vi_ipcm.audio_codec_tag!r}')
+
+# --- 对照: 不是 ipcm 的标签不受影响 ---
+# ⚠️ 视频流**必须带 bit_rate**, 否则码率是 0 → 压根到不了 ipcm 那条判据。
+_video_ok = dict(_video, bit_rate='40000000')
+for _tag in ('sowt', 'mp4a', '[15][0][0][0]'):
+    _v = parse_video_info(
+        _probe([_video_ok, {'codec_type': 'audio', 'codec_name': 'aac',
+                            'channels': 2, 'sample_rate': '48000',
+                            'codec_tag': '0x000f' if '[' in _tag else '0x6970636d',
+                            'codec_tag_string': _tag}],
+               {'format_name': 'mpegts'}),
+        '/x/a.ts', '/x', 30000.0, 48.0)
+    check(f'标签 {_tag!r} 不算 ipcm → 达标',
+          _v.is_passing is True, f'got={_v.is_passing!r}')
 
 # ---------------------------------------------------------------------------
 print(f'\n{"=" * 60}')

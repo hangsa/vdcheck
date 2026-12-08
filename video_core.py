@@ -38,6 +38,15 @@ VIDEO_EXTENSIONS = {
 FG_PASS = '#228B22'   # 绿字 (达标)
 FG_FAIL = '#DC143C'   # 红字 (不达标)
 
+# 音频流的**容器标签** 'ipcm' —— ISO/IEC 23003-5 定义的**通用**整数 PCM
+# 标签 (QuickTime/MOV 的采样描述里写的就是它)。它意味着**未压缩**音轨:
+# 48kHz/16bit/立体声 ≈ 1536 kbps 裸 PCM (AAC 只要 128~320 kbps)。
+#
+# ⚠️ **2026-12-08 用户要求**: 音频的 codec_tag_string 是 'ipcm' 时
+#   ①「音频格式」列**标红** ②结果判**不达标**。
+# 这是**第三条**不达标的判据 (前两条: 码率、采样率)。
+IPCM_TAG = 'ipcm'
+
 # 阈值默认值。原先 video_qt.py 与 video_checker.py (Tk 版) **各有一份
 # 字面量** —— 改一处忘一处就会静默不一致。Tk 版删掉后, core 是唯一定义处,
 # 界面层一律从这里 import。
@@ -102,6 +111,11 @@ class VideoInfo:
     # Matroska 没有 4CC 标签 → ffprobe 报零 FourCC '[0][0][0][0]' → 归一成
     # 'N/A' (见 parse_video_info)。
     audio_codec_tag: str = 'N/A'
+    # **原始**的 ffprobe `codec_tag_string` (未经 codec_tag_display 加工),
+    # 例如 'ipcm' / 'sowt' / 'mp4a' / '[15][0][0][0]'。判据要用**原始值**
+    # —— 'ipcm' 在 TS 上会变成 '[15][0][0][0]' → '15-2' (加工后就不是
+    # 'ipcm' 了, 但那条规则本来也只针对 MOV 的 'ipcm')。
+    audio_codec_tag_raw: str = ''
     # NEW: 色彩信息 —— ffprobe 视频流的 color_primaries (颜色基准) 与
     # color_transfer (颜色映射/传递函数)。**原样保留 ffprobe 的值**, 不加工
     # (用户 2026-10-29 明确选的: 「不加工, ffprobe 原样」) —— 所以
@@ -949,10 +963,12 @@ def parse_video_info(
     #   零 FourCC     ('[0][0][0][0]' = Matroska 根本没有标签)
     # 详见 codec_tag_display()。
     audio_codec_tag = 'N/A'
+    audio_codec_tag_raw = ''
     if audio_stream is not None:
+        audio_codec_tag_raw = (audio_stream.get('codec_tag_string') or '').strip()
         audio_codec_tag = codec_tag_display(
             audio_stream.get('codec_tag'),
-            audio_stream.get('codec_tag_string'),
+            audio_codec_tag_raw,
             codec_name=audio_codec,
             profile=audio_stream.get('profile') or '',
             is_mpegts='mpegts' in (fmt.get('format_name') or ''),
@@ -1028,7 +1044,10 @@ def parse_video_info(
     if not container_format:
         container_format = ext if ext else 'N/A'
 
-    is_passing = (bitrate_kbps >= bitrate_std) and sample_rate_passing
+    # 达标 = 码率达标 **且** 采样率达标 **且** 音频不是 ipcm (未压缩 PCM)。
+    # ⚠️ 第三条判据 2026-12-08 用户加的: 音频标签是 'ipcm' → 不达标。
+    is_passing = ((bitrate_kbps >= bitrate_std) and sample_rate_passing
+                  and audio_codec_tag_raw != IPCM_TAG)
 
     return VideoInfo(
         rel_path=rel_path,
@@ -1052,6 +1071,7 @@ def parse_video_info(
         full_path=full_path,
         container_format=container_format,  # NEW
         audio_codec_tag=audio_codec_tag,  # NEW: 音频编码的容器标签 ('ipcm' 等)
+        audio_codec_tag_raw=audio_codec_tag_raw,  # NEW: 未加工的原始标签
         color_primaries=color_primaries,  # NEW
         color_transfer=color_transfer,  # NEW
     )
@@ -1122,6 +1142,11 @@ def codec_tag_display(codec_tag, codec_tag_string, codec_name='',
 
 def _cell_fg(info: VideoInfo, key: str) -> str | None:
     """决定一个 cell 的前景色。None 表示用系统默认色。"""
+    # ⚠️ **ipcm 音轨 → 「音频格式」列标红** (2026-12-08 用户要求)。
+    # 这一条**先于**「达标行全绿」判断 —— 就算别的条件都过了 (码率、采样率),
+    # 这一格也是红的 (ipcm = 未压缩音轨, 不能当成达标素材)。
+    if key == 'audio_format' and info.audio_codec_tag_raw == IPCM_TAG:
+        return FG_FAIL
     if info.is_passing:
         return FG_PASS
 
@@ -1130,6 +1155,8 @@ def _cell_fg(info: VideoInfo, key: str) -> str | None:
         failing.add('bitrate')
     if not info.sample_rate_passing:
         failing.add('audio_sample_rate')
+    if info.audio_codec_tag_raw == IPCM_TAG:
+        failing.add('audio_format')
 
     return FG_FAIL if key in failing else None
 
