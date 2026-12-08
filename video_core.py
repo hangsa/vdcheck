@@ -92,6 +92,16 @@ class VideoInfo:
     sample_rate_std: float      # NEW: 采样率阈值（kHz），扫描时写入
     full_path: str
     container_format: str = 'N/A'  # NEW: 容器格式（如 'mp4'/'matroska'），ffprobe format_name 优先，缺则回退到扩展名
+    # NEW: 音频编码的**容器标签** (ffprobe 的 `codec_tag_string`) —— 采样
+    # 描述里写着的那个 4CC。跟 `audio_codec` 是**两个层级**:
+    #   audio_codec     = ffmpeg 解出来的内部 codec id ('pcm_s16le')
+    #   audio_codec_tag = 容器里写着的字面量 ('ipcm' / 'sowt' / 'mp4a')
+    # 'ipcm' 是 ISO/IEC 23003-5 的**通用**标签 (只说「整数 PCM」, 不含位深);
+    # ffmpeg 还要读声音描述才能定出 16/24/32 位 → 所以 'ipcm' 那一栏
+    # 单独看**看不出位深**, 而 audio_codec 看得出。
+    # Matroska 没有 4CC 标签 → ffprobe 报零 FourCC '[0][0][0][0]' → 归一成
+    # 'N/A' (见 parse_video_info)。
+    audio_codec_tag: str = 'N/A'
     # NEW: 色彩信息 —— ffprobe 视频流的 color_primaries (颜色基准) 与
     # color_transfer (颜色映射/传递函数)。**原样保留 ffprobe 的值**, 不加工
     # (用户 2026-10-29 明确选的: 「不加工, ffprobe 原样」) —— 所以
@@ -931,6 +941,17 @@ def parse_video_info(
     audio_codec = audio_stream.get('codec_name', 'N/A') if audio_stream else 'N/A'
     audio_channels = str(audio_stream.get('channels', 'N/A')) if audio_stream else 'N/A'
 
+    # 音频编码的**容器标签** (ffprobe 的 codec_tag_string) —— 「音频格式」
+    # 列的第二段 ('pcm_s16le / ipcm')。
+    # ⚠️ Matroska 没有 4CC 标签, ffprobe 打的是**零 FourCC** '[0][0][0][0]'
+    # (实测: mkv/aac → codec_tag_string='[0][0][0][0]') —— 那是「没有标签」,
+    # 不是标签本身 → 归一成 'N/A'。空串同理 (某些流没有这个键)。
+    audio_codec_tag = 'N/A'
+    if audio_stream is not None:
+        raw_tag = (audio_stream.get('codec_tag_string') or '').strip()
+        if raw_tag and raw_tag != '[0][0][0][0]':
+            audio_codec_tag = raw_tag
+
     # 音频采样率 (Hz -> kHz)
     sample_rate_hz = 0.0
     if audio_stream is not None:
@@ -1024,6 +1045,7 @@ def parse_video_info(
         sample_rate_std=sample_rate_std,
         full_path=full_path,
         container_format=container_format,  # NEW
+        audio_codec_tag=audio_codec_tag,  # NEW: 音频编码的容器标签 ('ipcm' 等)
         color_primaries=color_primaries,  # NEW
         color_transfer=color_transfer,  # NEW
     )
