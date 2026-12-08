@@ -36,7 +36,8 @@ from video_core import (
     DEFAULT_BITRATE_KBPS, DEFAULT_SAMPLE_RATE_KHZ, EXTRACT_THUMB_W,
     VIDEO_EXTENSIONS, DocumentFormatError, VideoInfo, _cell_fg,
     _extract_sort_key, _header_text_with_arrow, _next_sort_state,
-    actual_seconds_for_token, build_poster_jobs, detect_hw_backends,
+    actual_seconds_for_token, audio_codec_display, build_poster_jobs,
+    detect_hw_backends,
     download_poster,
     extract_frame, format_title, guess_clipname_column, guess_link_columns,
     guess_partname_column, is_reverse_token, match_snapshots, parse_threshold,
@@ -188,48 +189,34 @@ class ColumnSpec:
 # 2026-10-29 返工轮 1: 四列各再 +10px —— 原来只剩 10~13px 余量,
 # 换到 Segoe UI 上表头可能被截成 '码率(kbps...'; 加宽后余量 ~20~23px。
 # (当时合计 1145 → 1185px; 其后规格列 140 → 160、新增色彩列 142 → 1347px;
-#  2026-12-08 拆出「音频格式」列 → 1417px, 见下面的说明)
+#  2026-12-08 规格列 160 → 195 (见下面的说明) → 1382px)
 #
-# ⚠️ **2026-12-08: 音频编码从「规格」列里拆出来了** —— 规格列现在只放
-# 容器 + 视频编码 ('mov / prores'), 音频编码 + 它的**容器标签**单列为
-# 「音频格式」('pcm_s16le / ipcm')。原因: 标签那一层 (MediaInfo 的
-# 「编解码器 ID」) 之前完全看不到, 而 'ipcm' 这种通用标签跟位深有关,
-# 混在规格列里既看不出来也截断。
-#
-# 列宽总和 1347 → 1417px。窗口仍是 1440 (视口 ~1428px) → 余量 11px,
-# 不出横向滚动条。为了腾出这 70px, 压了五个**有富余**的列:
-#   规格 160 → 150 (少了音频段, 但 'mpegts / mpeg2video' 有 135px)
-#   标题 300 → 270 (标题本来就是最长的一列, 长路径截断 + 悬停看全文)
-#   分辨率 90 → 80 ('1920x1080' 实测 68px, 预算 70 装得下)
-#   时长 75 → 70 ('01:23:45' 实测 55px, 预算 60 装得下)
-#   文件大小 75 → 70 ('文件大小' 表头 53px, 预算 60 装得下)
-# 四个**可排序列**一列没碰 —— 它们的宽度要装下「表头文字 + 排序箭头」,
-# 换到 Segoe UI 上还要留 ~20px 平台余量 (见上面的注释)。
+# ⚠️ **2026-12-08: 规格列 160 → 195px** —— 音频编码仍然并在这一列里
+# ('容器 / 视频编码 / 音频编码'), 但音频是 **ipcm** 时, 编码名会从
+# 'pcm_s16le' 改成 'ipcm_s16le' (多 4 个字符) → 最长的一条变成
+# 'matroska / h264 / ipcm_s16le' (实测 182px), 160 的预算 150 装不下 →
+# 会截成 'matroska / h264 / ipcm_s16...' (标签那一层就看不出来了)。
+# 195 的预算 185 装得下 182px。
+# 列宽总和 1347 → 1382px, 窗口仍是 1440 (视口 ~1428px) → 余量 46px。
 VIDEO_COLUMNS: list[ColumnSpec] = [
     ColumnSpec(None, '序号', 45, 'center', False),
-    ColumnSpec('title', '标题', 270, 'w', False),
-    ColumnSpec('resolution', '分辨率', 80),
+    ColumnSpec('title', '标题', 300, 'w', False),
+    ColumnSpec('resolution', '分辨率', 90),
     ColumnSpec('frame_rate', '帧率(fps)', 100, 'center', True),
     ColumnSpec('bitrate', '码率(kbps)', 110, 'center', True),
-    # 150 而不是 120: 音频编码拆走之后这一列短了, 但**容器名 + 视频编码**
-    # 最长的一条是 MPEG-TS 的 'mpegts / mpeg2video' (实测 135px) ——
-    # 120 的预算只有 110 → 会截成 'mpegts / mpeg...' (广播录的 TS 文件很常见,
-    # 不能截; 拆列之前这一列是 160 宽, 显示的是 'mpegts / mpeg2video...')。
-    # 150 的预算 140 装得下 135px, 还有 5px 余量。
-    ColumnSpec('spec', '规格', 150),
-    # 「音频格式」列 (2026-12-08): 音频编码 + 容器里的 4CC 标签。
-    # 130px = 'pcm_s16le / ipcm' 的实测宽 (108px) + 10px 余量。
-    # 位置: 用户要求紧跟在「规格」列后面 (2026-12-08)。
-    # 不可排序 —— 跟「规格」一样, 这类信息在批量场景下几乎恒定。
-    ColumnSpec('audio_format', '音频格式', 130),
+    # 规格列 = 容器 / 视频编码 / 音频编码 三段。
+    # 195px: 最长的一条是 'matroska / h264 / ipcm_s16le' (实测 182px),
+    # 预算 (195-10)=185 装得下。160 装不下 → 截成 '... / ipcm_s16...',
+    # 那就看不出标签了。
+    ColumnSpec('spec', '规格', 195),
     ColumnSpec('audio_channels', '声道数', 55),
     ColumnSpec('audio_sample_rate', '采样率(kHz)', 120, 'center', True),
     # 「色彩」列: 颜色基准 / 颜色映射函数, 两段用 ' / ' 分隔。
     # 142px = 'bt2020 / smpte2084' 的实测宽 (128px) + 10px 余量。
     # 位置: 用户要求放在「采样率」之后、「时长」之前 (2026-10-29)。
     ColumnSpec('color', '色彩', 142),
-    ColumnSpec('duration', '时长', 70),
-    ColumnSpec('file_size', '文件大小', 70),
+    ColumnSpec('duration', '时长', 75),
+    ColumnSpec('file_size', '文件大小', 75),
     ColumnSpec('result', '结果', 75, 'center', True),
 ]
 
@@ -326,18 +313,14 @@ class VideoTableModel(QAbstractTableModel):
         if key == 'title':
             return format_title(info)
         if key == 'spec':
-            # 分隔符**前后各留一个空格**: 'mov / prores' (用户 2026-10-29 提的)
-            # ⚠️ 音频编码**不在这一列**了 (2026-12-08) → 拆去「音频格式」列
-            return f"{info.container_format} / {info.video_codec}"
-        if key == 'audio_format':
-            # 音频编码 + 它的**容器标签**: 'pcm_s16le / ipcm'
-            # 两个层级: audio_codec 是 ffmpeg 解出来的 codec id, audio_codec_tag
-            # 是容器里写着的 4CC (MediaInfo 的「编解码器 ID」)。
-            # 两段都缺 (没有音频流) → 只显示一段, 别显示 'N/A / N/A';
-            # 只缺一段 (例如 mkv 没标签, 或标签解析不出 codec) → 照样显示两段。
-            if info.audio_codec == 'N/A' and info.audio_codec_tag == 'N/A':
-                return 'N/A'
-            return f"{info.audio_codec} / {info.audio_codec_tag}"
+            # 分隔符**前后各留一个空格**: 'mov / prores / pcm_s16le'
+            # (用户 2026-10-29 提的)
+            # ⚠️ 音频是 **ipcm** 时, 音频编码会从 'pcm_s16le' 改成
+            # 'ipcm_s16le' (把容器标签编进编码名, 见 video_core.
+            # audio_codec_display) —— 未压缩音轨一眼看得出来。
+            audio = audio_codec_display(info.audio_codec,
+                                        info.audio_codec_tag_raw)
+            return f"{info.container_format} / {info.video_codec} / {audio}"
         if key == 'color':
             # 颜色基准 / 颜色映射函数 —— ffprobe 原样, 不加工
             return f"{info.color_primaries} / {info.color_transfer}" 
@@ -4194,12 +4177,12 @@ class MainWindow(QMainWindow):
         # + 「下载海报」入口隐藏 + 「清除记录」「定点截图」右移 100px)。
         # 改这里要同时改产品文档 §4.1 与 CHANGELOG 的对应条目。
         self.setWindowTitle('视频检测v4.5')
-        # 1440 而不是 1280: 列宽总和 1417px (45 序号 + 1372 数据列), 1280 的窗口装不下
-        # → 主表格会出现横向滚动条。1440 装得下 (可用 ~1428px, 余量 11px)。
+        # 1440 而不是 1280: 列宽总和 1382px (45 序号 + 1337 数据列), 1280 的窗口装不下
+        # → 主表格会出现横向滚动条。1440 装得下 (可用 ~1428px, 余量 46px)。
         # 代价: 1366px 宽的笔记本屏幕放不下 (用户 2026-10-29 知情选定)。
-        # ⚠️ 2026-12-08 加了「音频格式」列 (1417px) —— 窗口宽度**没动**,
-        # 靠压「规格」「分辨率」「时长」「文件大小」四列腾出空间 (见
-        # VIDEO_COLUMNS 上面的说明)。余量只剩 11px: 再加列就得重新取舍。
+        # ⚠️ 2026-12-08: 规格列 160 → 195px (音频是 ipcm 时编码名多 4 个字符
+        # → 'matroska / h264 / ipcm_s16le' = 182px, 160 装不下)。列数仍是
+        # 12 列, 窗口宽度**没动**。
         self.resize(1440, 700)
         self.setMinimumSize(1000, 500)
 

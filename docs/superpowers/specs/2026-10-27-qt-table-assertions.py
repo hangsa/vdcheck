@@ -84,7 +84,7 @@ def main():
             color_primaries='bt2020', color_transfer='smpte2084')
 
     section("列集合")
-    check("13 列 (序号 + 12 数据列)", len(VIDEO_COLUMNS) == 13,
+    check("12 列 (序号 + 11 数据列)", len(VIDEO_COLUMNS) == 12,
           f"got={len(VIDEO_COLUMNS)}")
     check("第 0 列是序号列 (key=None)", VIDEO_COLUMNS[0].key is None)
     check("序号列宽 45", VIDEO_COLUMNS[0].width == 45)
@@ -92,8 +92,8 @@ def main():
     keys = [c.key for c in VIDEO_COLUMNS[1:]]
     check("数据列 key 与产品文档一致",
           keys == ['title', 'resolution', 'frame_rate', 'bitrate', 'spec',
-                   'audio_format', 'audio_channels', 'audio_sample_rate',
-                   'color', 'duration', 'file_size', 'result'], f"got={keys}")
+                   'audio_channels', 'audio_sample_rate', 'color',
+                   'duration', 'file_size', 'result'], f"got={keys}")
     check("「色彩」列在「采样率」之后、「时长」之前 (用户 2026-10-29 定的位置)",
           keys.index('color') == keys.index('audio_sample_rate') + 1
           and keys.index('color') == keys.index('duration') - 1,
@@ -101,20 +101,16 @@ def main():
           f"color@{keys.index('color')} duration@{keys.index('duration')}")
     check("只有 title 左对齐, 其余居中",
           [c.align for c in VIDEO_COLUMNS[1:]]
-          == ['w'] + ['center'] * 11,
+          == ['w'] + ['center'] * 10,
           f"got={[c.align for c in VIDEO_COLUMNS[1:]]}")
     check("可排序列 4 个",
           sorted(c.key for c in VIDEO_COLUMNS if c.sortable)
           == ['audio_sample_rate', 'bitrate', 'frame_rate', 'result'],
           f"got={sorted(c.key for c in VIDEO_COLUMNS if c.sortable)}")
-    for removed in ('container_format', 'video_codec'):
+    for removed in ('container_format', 'video_codec', 'audio_codec'):
         check(f"数据列里没有 {removed} (合进了 spec 列)",
               removed not in keys, f"got={keys}")
-    check("数据列里没有 audio_codec (2026-12-08 起音频编码单列为「音频格式」, "
-          "key 是 audio_format 不是 audio_codec)",
-          'audio_codec' not in keys, f"got={keys}")
     check("数据列含 spec", 'spec' in keys, f"got={keys}")
-    check("数据列含 audio_format", 'audio_format' in keys, f"got={keys}")
     check("数据列含 color", 'color' in keys, f"got={keys}")
     check("「色彩」列不可排序 (跟「规格」一样, 颜色信息不参与排序)",
           not [c for c in VIDEO_COLUMNS if c.key == 'color' and c.sortable],
@@ -237,16 +233,15 @@ def main():
               got == format_title(mt.sorted_rows[r]), f"got={got!r}")
 
     section("spec 列格式")
-    # ⚠️ 2026-12-08: 音频编码拆去了「音频格式」列 → 规格列只剩两段
     spec_cases = [
         (dict(container_format='mp4', video_codec='h264', audio_codec='aac'),
-         'mp4 / h264'),
+         'mp4 / h264 / aac'),
         (dict(container_format='matroska', video_codec='h264', audio_codec='aac'),
-         'matroska / h264'),
+         'matroska / h264 / aac'),
         (dict(container_format='mp4', video_codec='h264', audio_codec='N/A'),
-         'mp4 / h264'),
+         'mp4 / h264 / N/A'),
         (dict(container_format='mp4', video_codec='N/A', audio_codec='N/A'),
-         'mp4 / N/A'),
+         'mp4 / N/A / N/A'),
     ]
     ms = VideoTableModel(VIDEO_COLUMNS)
     for kw, _want in spec_cases:
@@ -266,8 +261,8 @@ def main():
         msp.append_result(inf)
     app.processEvents()
     got_spec = msp.data(msp.index(0, col_of('spec')), Qt.DisplayRole)
-    check("规格列显示 'mp4 / h264' (分隔符前后有空格)",
-          got_spec == 'mp4 / h264', f"got={got_spec!r}")
+    check("规格列显示 'mp4 / h264 / aac' (分隔符前后有空格)",
+          got_spec == 'mp4 / h264 / aac', f"got={got_spec!r}")
     check("规格列的分隔符是 ' / ' 而不是裸的 '/'",
           ' / ' in got_spec and '/' not in got_spec.replace(' / ', ''),
           f"got={got_spec!r}")
@@ -500,7 +495,7 @@ def main():
               got == want, f"got={got!r} want={want!r}")
     check("短文本原样返回 (不截断)",
           mt2.data(mt2.index(0, col_of('spec')), Qt.DisplayRole)
-          == 'mp4 / h264',
+          == 'mp4 / h264 / aac',
           f"got={mt2.data(mt2.index(0, col_of('spec')), Qt.DisplayRole)!r}")
 
     section("序号列 = 排序后的新位置")

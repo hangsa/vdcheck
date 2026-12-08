@@ -101,20 +101,11 @@ class VideoInfo:
     sample_rate_std: float      # NEW: 采样率阈值（kHz），扫描时写入
     full_path: str
     container_format: str = 'N/A'  # NEW: 容器格式（如 'mp4'/'matroska'），ffprobe format_name 优先，缺则回退到扩展名
-    # NEW: 音频编码的**容器标签** (ffprobe 的 `codec_tag_string`) —— 采样
-    # 描述里写着的那个 4CC。跟 `audio_codec` 是**两个层级**:
-    #   audio_codec     = ffmpeg 解出来的内部 codec id ('pcm_s16le')
-    #   audio_codec_tag = 容器里写着的字面量 ('ipcm' / 'sowt' / 'mp4a')
-    # 'ipcm' 是 ISO/IEC 23003-5 的**通用**标签 (只说「整数 PCM」, 不含位深);
-    # ffmpeg 还要读声音描述才能定出 16/24/32 位 → 所以 'ipcm' 那一栏
-    # 单独看**看不出位深**, 而 audio_codec 看得出。
-    # Matroska 没有 4CC 标签 → ffprobe 报零 FourCC '[0][0][0][0]' → 归一成
-    # 'N/A' (见 parse_video_info)。
-    audio_codec_tag: str = 'N/A'
-    # **原始**的 ffprobe `codec_tag_string` (未经 codec_tag_display 加工),
-    # 例如 'ipcm' / 'sowt' / 'mp4a' / '[15][0][0][0]'。判据要用**原始值**
-    # —— 'ipcm' 在 TS 上会变成 '[15][0][0][0]' → '15-2' (加工后就不是
-    # 'ipcm' 了, 但那条规则本来也只针对 MOV 的 'ipcm')。
+    # **原始**的 ffprobe `codec_tag_string` —— 采样描述里写着的那个 4CC
+    # ('ipcm' / 'sowt' / 'mp4a' / '[15][0][0][0]')。
+    # ⚠️ 判据用**原始值**: 'ipcm' 是 ISO/IEC 23003-5 的**通用**整数 PCM
+    # 标签 (MOV/QuickTime 的采样描述里写的就是它) → **未压缩**音轨。
+    # MPEG-TS 的原始值是 '[15][0][0][0]' (stream_type 0x0F) → **不算** ipcm。
     audio_codec_tag_raw: str = ''
     # NEW: 色彩信息 —— ffprobe 视频流的 color_primaries (颜色基准) 与
     # color_transfer (颜色映射/传递函数)。**原样保留 ffprobe 的值**, 不加工
@@ -955,24 +946,10 @@ def parse_video_info(
     audio_codec = audio_stream.get('codec_name', 'N/A') if audio_stream else 'N/A'
     audio_channels = str(audio_stream.get('channels', 'N/A')) if audio_stream else 'N/A'
 
-    # 音频编码的**容器标签** (ffprobe 的 codec_tag_string) —— 「音频格式」
-    # 列的第二段 ('pcm_s16le / ipcm')。⚠️ 这里要**加工**一下: ffprobe 把
-    # tag 的 4 个字节逐个打出来, 不可打印的字节写成 '[n]' →
-    #   FourCC        ('ipcm' / 'mp4a' / 'sowt') → 原样
-    #   数字编号      ('[15][0][0][0]' = MPEG-TS 的 stream_type 0x0F)
-    #   零 FourCC     ('[0][0][0][0]' = Matroska 根本没有标签)
-    # 详见 codec_tag_display()。
-    audio_codec_tag = 'N/A'
+    # 音频编码的**原始容器标签** —— 只用来判 'ipcm' (未压缩音轨)。
     audio_codec_tag_raw = ''
     if audio_stream is not None:
         audio_codec_tag_raw = (audio_stream.get('codec_tag_string') or '').strip()
-        audio_codec_tag = codec_tag_display(
-            audio_stream.get('codec_tag'),
-            audio_codec_tag_raw,
-            codec_name=audio_codec,
-            profile=audio_stream.get('profile') or '',
-            is_mpegts='mpegts' in (fmt.get('format_name') or ''),
-        )
 
     # 音频采样率 (Hz -> kHz)
     sample_rate_hz = 0.0
@@ -1070,82 +1047,37 @@ def parse_video_info(
         sample_rate_std=sample_rate_std,
         full_path=full_path,
         container_format=container_format,  # NEW
-        audio_codec_tag=audio_codec_tag,  # NEW: 音频编码的容器标签 ('ipcm' 等)
-        audio_codec_tag_raw=audio_codec_tag_raw,  # NEW: 未加工的原始标签
+        audio_codec_tag_raw=audio_codec_tag_raw,  # NEW: 原始容器标签 ('ipcm' 等)
         color_primaries=color_primaries,  # NEW
         color_transfer=color_transfer,  # NEW
     )
 
 
-# MPEG-TS 的 codec tag **不是 FourCC**, 是 PMT 里的 stream_type (一个数字)。
-# ffprobe 把它当 FourCC 逐字节打出来 → '[15][0][0][0]' 这种没法看的东西。
-#
-# MediaInfo 的写法 (用户 2026-12-08 报的): 视频 '27' (H.264), 音频
-# '15-2' —— '<stream_type>' + (AAC 的 AOT)。AAC 的 AOT 从 ffprobe 的
-# `profile` 拿 (LC=2 / Main=1 / SSR=3 / LTP=4 / HE-AAC=5 / HE-AACv2=29 …)。
-_AAC_AOT_BY_PROFILE = {
-    'Main': 1, 'LC': 2, 'SSR': 3, 'LTP': 4, 'Scalable': 6,
-    'HE-AAC': 5, 'HE-AACv2': 29,
-    'ER AAC LC': 17, 'ER AAC LD': 19, 'ER AAC ELD': 23, 'USAC': 42,
-}
+def audio_codec_display(audio_codec: str, codec_tag_raw: str) -> str:
+    """音频编码在**规格列**里显示的名字。
 
+    ⚠️ 2026-12-08 用户要求: 音频是 PCM 且容器标签是 'ipcm' 时, 编码名从
+    `'pcm_s16le'` 改成 **`'ipcm_s16le'`** —— 把「容器标签」这一层信息直接
+    编进编码名里 (规格列是 '容器 / 视频编码 / 音频编码' 三段, 音频段在最后)。
 
-def codec_tag_display(codec_tag, codec_tag_string, codec_name='',
-                      profile='', is_mpegts=False) -> str:
-    """把 ffprobe 的 codec tag 变成**人能看懂**的字符串。
+    'ipcm' 是 ISO/IEC 23003-5 的**通用**整数 PCM 标签 (MOV/QuickTime 的采样
+    描述里写的就是它) → 未压缩音轨。ffmpeg 解出来的 codec id 是 'pcm_*'
+    (带位深), 两者拼在一起才看得出「这是未压缩的 PCM」。
 
-    ffprobe 的 `codec_tag_string` 是把 tag 的 4 个字节逐个打出来, 不可打印
-    的字节写成 '[n]' → 三种情况:
-
-    | 形态 | 含义 | 本函数返回 |
-    |---|---|---|
-    | `'ipcm'` / `'mp4a'` / `'sowt'` | 真的 FourCC | 原样 |
-    | `'[15][0][0][0]'` | **数字编号**, 不是 FourCC (MPEG-TS 的 stream_type 就是) | 按容器翻译 (见下) |
-    | `'[0][0][0][0]'` / 空 | **没有标签** (Matroska 等) | `'N/A'` |
-
-    数字编号的翻译:
-    - **MPEG-TS** → MediaInfo 的写法: `'<stream_type>'` (AAC 再接 AOT,
-      如 `'15-2'`)。stream_type 取自 `codec_tag` 这个整数 (0x0F → 15)。
-    - 其它容器 → 退化成十进制数字 (至少不是 '[15][0][0][0]' 这种噪音)。
-
-    参数 `codec_tag` 是 ffprobe 的**整数** tag (`codec_tag=0x000f`),
-    `codec_tag_string` 是它的字符串形式; 两者都给才判断得准。
+    其它情况原样返回 (例如 'aac' / 'pcm_s16le' 而标签是 'sowt' 的)。
     """
-    raw = (codec_tag_string or '').strip()
-    if raw and '[' not in raw:
-        return raw                       # 真的 FourCC → 原样
-    # 到这里 = 「不是 FourCC」→ 数字编号, 或者压根没有标签
-    # ⚠️ ffprobe 的 JSON 里 `codec_tag` 是**十六进制字符串** ('0x000f'),
-    # 不是整数 → int(x, 0) 才能吃下 ('0x' 前缀自动识别); 直接 int('0x000f')
-    # 会 ValueError。
-    if isinstance(codec_tag, str):
-        try:
-            number = int(codec_tag, 0)
-        except ValueError:
-            number = 0
-    else:
-        try:
-            number = int(codec_tag or 0)
-        except (TypeError, ValueError):
-            number = 0
-    if not number:
-        return 'N/A'                      # Matroska 之类: 没有标签
-    if is_mpegts:
-        text = str(number)                # stream_type (0x0F → 15)
-        if codec_name == 'aac':
-            aot = _AAC_AOT_BY_PROFILE.get(profile)
-            if aot:
-                text += f'-{aot}'
-        return text
-    return str(number)
+    if codec_tag_raw == IPCM_TAG and audio_codec.startswith('pcm'):
+        return 'ipcm' + audio_codec[len('pcm'):]
+    return audio_codec
 
 
 def _cell_fg(info: VideoInfo, key: str) -> str | None:
     """决定一个 cell 的前景色。None 表示用系统默认色。"""
-    # ⚠️ **ipcm 音轨 → 「音频格式」列标红** (2026-12-08 用户要求)。
+    # ⚠️ **ipcm 音轨 → 「规格」列标红** (2026-12-08 用户要求)。音频信息在
+    # 规格列里 (第三段), 所以红的是**规格**这一格。
     # 这一条**先于**「达标行全绿」判断 —— 就算别的条件都过了 (码率、采样率),
     # 这一格也是红的 (ipcm = 未压缩音轨, 不能当成达标素材)。
-    if key == 'audio_format' and info.audio_codec_tag_raw == IPCM_TAG:
+    if key == 'spec' and info.audio_codec_tag_raw == IPCM_TAG:
         return FG_FAIL
     if info.is_passing:
         return FG_PASS
@@ -1156,7 +1088,7 @@ def _cell_fg(info: VideoInfo, key: str) -> str | None:
     if not info.sample_rate_passing:
         failing.add('audio_sample_rate')
     if info.audio_codec_tag_raw == IPCM_TAG:
-        failing.add('audio_format')
+        failing.add('spec')
 
     return FG_FAIL if key in failing else None
 
