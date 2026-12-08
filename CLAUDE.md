@@ -48,7 +48,7 @@ Run **every** script before claiming a change is done:
 for f in docs/superpowers/specs/*-assertions.py; do QT_QPA_PLATFORM=offscreen python3 "$f" >/dev/null || echo "FAIL $(basename $f)"; done
 ```
 
-The pure functions in `video_core.py` (`parse_video_info`, `parse_threshold`, `format_duration`, `format_file_size`, `format_title`, `truncate_text`, `scan_video_files`, `run_ffprobe_many`, `parse_snapshot_filename`, `scan_existing_snapshots`, `match_snapshots`, `time_token_sort_key`, `unique_snapshot_paths`, `read_tabular_document`, `guess_clipname_column`, `guess_link_columns`, `guess_partname_column`, `unique_poster_path`, `is_reverse_token`, `strip_reverse_marker`, `actual_seconds_for_token`, `render_filename`, `extension_for_url`, `poster_default_dir`, `build_poster_jobs`, `download_poster`, `_cell_fg`, `_extract_sort_key`, `_next_sort_state`, `_header_text_with_arrow`) are the testable seam — import them directly, no fixtures needed.
+The pure functions in `video_core.py` (`parse_video_info`, `parse_threshold`, `format_duration`, `format_file_size`, `format_title`, `truncate_text`, `scan_video_files`, `run_ffprobe_many`, `parse_snapshot_filename`, `scan_existing_snapshots`, `match_snapshots`, `time_token_sort_key`, `unique_snapshot_paths`, `read_tabular_document`, `guess_clipname_column`, `guess_link_columns`, `guess_partname_column`, `unique_poster_path`, `is_reverse_token`, `strip_reverse_marker`, `actual_seconds_for_token`, `render_filename`, `extension_for_url`, `poster_default_dir`, `build_poster_jobs`, `download_poster`, `codec_tag_display`, `_cell_fg`, `_extract_sort_key`, `_next_sort_state`, `_header_text_with_arrow`) are the testable seam — import them directly, no fixtures needed.
 
 `video_poster.py` has its own seam — all the **pure** functions work **without
 OpenCV installed**: `is_scene_cut`, `composition_score`, `sharpness_score`,
@@ -96,7 +96,15 @@ track → select). It would bloat `video_core` by thousands of lines. It is also
 **Table** — `VideoTableModel(QAbstractTableModel)` + `QTableView`. The table area contains **no native child windows** — that is the root fix for "restore from taskbar shows a black table area" (a Qt top-level window is rendered offscreen and blitted once, so there is no half-painted intermediate state).
 
 - Columns are declared once in `VIDEO_COLUMNS: list[ColumnSpec]` (13 columns: 序号 / title / resolution / frame_rate / bitrate / spec / **audio_format** / audio_channels / audio_sample_rate / color / duration / file_size / result). `ColumnSpec.key is None` means the 序号 column.
-  - ⚠️ **「音频格式」列 (2026-12-08)** — 音频编码从「规格」列里拆出来了。规格列现在只放 **容器 + 视频编码** (`mov / prores`); 「音频格式」列放 **音频编码 + 它的容器标签** (`pcm_s16le / ipcm`)。两个层级: `audio_codec` = ffprobe 的 `codec_name` (ffmpeg 解出来的 codec id, **含位深**), `audio_codec_tag` = ffprobe 的 `codec_tag_string` (容器里写着的 4CC = MediaInfo 的「编解码器 ID」)。`ipcm` 是 ISO/IEC 23003-5 的**通用**整数 PCM 标签, 单独看**看不出位深** → 所以两个都要显示。⚠️ **Matroska 没有 4CC 标签** (ffprobe 报零 FourCC `[0][0][0][0]`) → 归一成 `N/A`, 否则满屏 `[0][0][0][0]`。列宽总和 1347 → **1417px** (窗口仍是 1440, 靠压规格 160→120 / 分辨率 90→80 / 时长 75→70 / 文件大小 75→70 腾出空间)
+  - ⚠️ **「音频格式」列 (2026-12-08)** — 音频编码从「规格」列里拆出来了。规格列现在只放 **容器 + 视频编码** (`mov / prores`); 「音频格式」列放 **音频编码 + 它的容器标签** (`pcm_s16le / ipcm`)。两个层级: `audio_codec` = ffprobe 的 `codec_name` (ffmpeg 解出来的 codec id, **含位深**), `audio_codec_tag` = ffprobe 的 `codec_tag_string` (容器里写着的 4CC = MediaInfo 的「编解码器 ID」)。`ipcm` 是 ISO/IEC 23003-5 的**通用**整数 PCM 标签, 单独看**看不出位深** → 所以两个都要显示。列宽总和 1347 → **1417px** (窗口仍是 1440, 靠压标题 300→270 / 规格 160→150 / 分辨率 90→80 / 时长 75→70 / 文件大小 75→70 腾出空间; ⚠️ **规格列不能更窄** —— 最长的常见组合是 MPEG-TS 的 `mpegts / mpeg2video` = 135px, 150 的预算 140 刚好装下)
+  - ⚠️ **`audio_codec_tag` 是「加工过」的**, 不是 ffprobe 的原样 —— 加工在纯函数 `video_core.codec_tag_display(codec_tag, codec_tag_string, codec_name, profile, is_mpegts)` 里。ffprobe 把 tag 的 4 个字节逐个打出来, 不可打印的字节写成 `[n]` → 三种形态:
+    | ffprobe 的 `codec_tag_string` | 含义 | 显示 |
+    |---|---|---|
+    | `'ipcm'` / `'mp4a'` / `'sowt'` | 真的 FourCC | 原样 |
+    | `'[15][0][0][0]'` | **数字编号, 不是 FourCC** | MPEG-TS 的 `stream_type` → 按 **MediaInfo 的写法** `'15-2'` (stream_type + AAC 的 AOT; AOT 从 ffprobe 的 `profile` 拿: LC=2 / Main=1 / HE-AAC=5 / HE-AACv2=29); 非 TS 容器 → 十进制 `'15'` |
+    | `'[0][0][0][0]'` / 空 | **没有标签** (Matroska 等) | `'N/A'` |
+    - ⚠️ ffprobe 的 JSON 里 **`codec_tag` 是十六进制字符串** (`'0x000f'`), 不是整数 → 必须 `int(x, 0)` 解析 (直接 `int('0x000f')` 会 ValueError)
+    - ⚠️ 用户 2026-12-08 报的「`[15][0][0][0]`」就是这个坑: 那个文件是 **MPEG-TS 的 AAC-ADTS** (stream_type 0x0F = 15), MediaInfo 显示 `15-2`
 - **Coloring** goes through `Qt.ForegroundRole` → the pure `video_core._cell_fg(info, key)`:
   - Passing rows → all cells use `FG_PASS` (`#228B22` green)
   - Failing rows → only the specific failing cells turn `FG_FAIL` (`#DC143C` red): always `title` and `result`; plus `bitrate` if `bitrate_kbps < bitrate_std`, plus `audio_sample_rate` if sample-rate check failed. Other cells return `None` so Qt uses the palette default (never hard-coded black).

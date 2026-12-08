@@ -197,8 +197,9 @@ class ColumnSpec:
 # 混在规格列里既看不出来也截断。
 #
 # 列宽总和 1347 → 1417px。窗口仍是 1440 (视口 ~1428px) → 余量 11px,
-# 不出横向滚动条。为了腾出这 70px, 压了四个**有富余**的列:
-#   规格 160 → 120 (少了音频段, 'matroska / h264' 实测 101px, 预算 110 装得下)
+# 不出横向滚动条。为了腾出这 70px, 压了五个**有富余**的列:
+#   规格 160 → 150 (少了音频段, 但 'mpegts / mpeg2video' 有 135px)
+#   标题 300 → 270 (标题本来就是最长的一列, 长路径截断 + 悬停看全文)
 #   分辨率 90 → 80 ('1920x1080' 实测 68px, 预算 70 装得下)
 #   时长 75 → 70 ('01:23:45' 实测 55px, 预算 60 装得下)
 #   文件大小 75 → 70 ('文件大小' 表头 53px, 预算 60 装得下)
@@ -206,14 +207,16 @@ class ColumnSpec:
 # 换到 Segoe UI 上还要留 ~20px 平台余量 (见上面的注释)。
 VIDEO_COLUMNS: list[ColumnSpec] = [
     ColumnSpec(None, '序号', 45, 'center', False),
-    ColumnSpec('title', '标题', 300, 'w', False),
+    ColumnSpec('title', '标题', 270, 'w', False),
     ColumnSpec('resolution', '分辨率', 80),
     ColumnSpec('frame_rate', '帧率(fps)', 100, 'center', True),
     ColumnSpec('bitrate', '码率(kbps)', 110, 'center', True),
-    # 120 而不是 160: 音频编码拆走之后, 最长的一条是 'matroska / h264'
-    # (实测 101px), 预算 (120-10)=110 装得下; 'matroska / prores_ks'
-    # (130px) 仍会截, 那时悬停给全文。
-    ColumnSpec('spec', '规格', 120),
+    # 150 而不是 120: 音频编码拆走之后这一列短了, 但**容器名 + 视频编码**
+    # 最长的一条是 MPEG-TS 的 'mpegts / mpeg2video' (实测 135px) ——
+    # 120 的预算只有 110 → 会截成 'mpegts / mpeg...' (广播录的 TS 文件很常见,
+    # 不能截; 拆列之前这一列是 160 宽, 显示的是 'mpegts / mpeg2video...')。
+    # 150 的预算 140 装得下 135px, 还有 5px 余量。
+    ColumnSpec('spec', '规格', 150),
     # 「音频格式」列 (2026-12-08): 音频编码 + 容器里的 4CC 标签。
     # 130px = 'pcm_s16le / ipcm' 的实测宽 (108px) + 10px 余量。
     # 位置: 用户要求紧跟在「规格」列后面 (2026-12-08)。

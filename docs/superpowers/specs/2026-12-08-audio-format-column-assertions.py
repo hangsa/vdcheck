@@ -46,7 +46,7 @@ from PySide6.QtCore import Qt  # noqa: E402
 _app = QApplication.instance() or QApplication([])
 import video_qt  # noqa: E402
 from video_qt import VIDEO_COLUMNS, VideoTableModel, MainWindow  # noqa: E402
-from video_core import VideoInfo, parse_video_info  # noqa: E402
+from video_core import VideoInfo, parse_video_info, codec_tag_display  # noqa: E402
 
 
 def mk(**kw):
@@ -166,6 +166,42 @@ vi_mkv = parse_video_info(
 check("Matroska 的 '[0][0][0][0]' 归一成 'N/A'",
       vi_mkv.audio_codec_tag == 'N/A', f'got={vi_mkv.audio_codec_tag!r}')
 
+# MPEG-TS: tag **不是 FourCC**, 是 PMT 的 stream_type → ffprobe 打成
+# '[15][0][0][0]' (0x0F = 15 = ADTS AAC)。MediaInfo 的写法是 '15-2'
+# (stream_type + AAC 的 AOT=LC)。⚠️ ffprobe 的 JSON 里 codec_tag 是
+# **十六进制字符串** '0x000f', 不是整数。
+vi_ts = parse_video_info(
+    _probe([_video, {'codec_type': 'audio', 'codec_name': 'aac',
+                     'channels': 2, 'sample_rate': '48000',
+                     'profile': 'LC', 'codec_tag': '0x000f',
+                     'codec_tag_string': '[15][0][0][0]'}],
+           {'format_name': 'mpegts'}),
+    '/x/a.ts', '/x', 30000.0, 48.0)
+check("MPEG-TS 的 '[15][0][0][0]' → '15-2' (MediaInfo 的写法)",
+      vi_ts.audio_codec_tag == '15-2', f'got={vi_ts.audio_codec_tag!r}')
+
+# ---------------------------------------------------------------------------
+section('4b. 纯函数 codec_tag_display')
+# ---------------------------------------------------------------------------
+cases = [
+    ('真的 FourCC 原样', ('0x6970636d', 'ipcm', 'pcm_s16le', '', False),
+     'ipcm'),
+    ('MPEG-TS 的 ADTS AAC', ('0x000f', '[15][0][0][0]', 'aac', 'LC', True),
+     '15-2'),
+    ('MPEG-TS 的 HE-AAC (AOT=5)', ('0x000f', '[15][0][0][0]', 'aac',
+                                  'HE-AAC', True), '15-5'),
+    ('MPEG-TS 的非 AAC (不接 AOT)', ('0x0003', '[3][0][0][0]', 'mp3', '',
+                                     True), '3'),
+    ('数字 tag 但不是 TS → 十进制', ('0x000f', '[15][0][0][0]', 'aac', 'LC',
+                                    False), '15'),
+    ('零 FourCC → 没有标签', (0, '[0][0][0][0]', 'aac', 'LC', False), 'N/A'),
+    ('空串 → 没有标签', (None, '', 'aac', 'LC', False), 'N/A'),
+    ('没有 codec_tag 键 → 没有标签', (None, None, 'aac', 'LC', False), 'N/A'),
+]
+for label, args, want in cases:
+    got = codec_tag_display(*args)
+    check(f'{label} → {want!r}', got == want, f'got={got!r}')
+
 # 没有 codec_tag_string 这个键 → 'N/A'
 vi_none = parse_video_info(
     _probe([_video, {k: v for k, v in _audio.items()
@@ -201,6 +237,30 @@ check('横向滚动条的最大值是 0',
       win.view.horizontalScrollBar().maximum() == 0,
       f"got={win.view.horizontalScrollBar().maximum()}")
 win.close()
+
+# ---------------------------------------------------------------------------
+section('5b. 规格列 / 音频格式列: 常见组合不能被截断')
+# ---------------------------------------------------------------------------
+# ⚠️ 2026-12-08 的回归: 拆列时把规格列压到 120 (预算 110) → MPEG-TS 的
+# 'mpegts / mpeg2video' (135px) 被截成 'mpegts / mpeg...' —— 那是广播录的
+# 常见文件, 不能截 (拆列之前这一列 160 宽, 显示得下)。
+for _container, _codec in (('mpegts', 'mpeg2video'), ('matroska', 'h264'),
+                           ('matroska', 'prores_ks'), ('mov', 'prores'),
+                           ('mp4', 'h264')):
+    _m = VideoTableModel(VIDEO_COLUMNS)
+    _m.append_result(mk(container_format=_container, video_codec=_codec,
+                         audio_codec='aac', audio_codec_tag='mp4a'))
+    _app.processEvents()
+    _got = _m.data(_m.index(0, col_of('spec')), Qt.DisplayRole)
+    _want = f'{_container} / {_codec}'
+    check(f'规格列 {_want!r} 不被截断', _got == _want, f'got={_got!r}')
+
+_m2 = VideoTableModel(VIDEO_COLUMNS)
+_m2.append_result(mk(audio_codec='pcm_s16le', audio_codec_tag='ipcm'))
+_app.processEvents()
+_got2 = _m2.data(_m2.index(0, col_of('audio_format')), Qt.DisplayRole)
+check("音频格式列 'pcm_s16le / ipcm' 不被截断",
+      _got2 == 'pcm_s16le / ipcm', f'got={_got2!r}')
 
 # ---------------------------------------------------------------------------
 section('6. 着色: 音频格式列**不参与**不达标着色 (跟规格列一样)')

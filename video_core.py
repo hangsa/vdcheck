@@ -942,15 +942,21 @@ def parse_video_info(
     audio_channels = str(audio_stream.get('channels', 'N/A')) if audio_stream else 'N/A'
 
     # 音频编码的**容器标签** (ffprobe 的 codec_tag_string) —— 「音频格式」
-    # 列的第二段 ('pcm_s16le / ipcm')。
-    # ⚠️ Matroska 没有 4CC 标签, ffprobe 打的是**零 FourCC** '[0][0][0][0]'
-    # (实测: mkv/aac → codec_tag_string='[0][0][0][0]') —— 那是「没有标签」,
-    # 不是标签本身 → 归一成 'N/A'。空串同理 (某些流没有这个键)。
+    # 列的第二段 ('pcm_s16le / ipcm')。⚠️ 这里要**加工**一下: ffprobe 把
+    # tag 的 4 个字节逐个打出来, 不可打印的字节写成 '[n]' →
+    #   FourCC        ('ipcm' / 'mp4a' / 'sowt') → 原样
+    #   数字编号      ('[15][0][0][0]' = MPEG-TS 的 stream_type 0x0F)
+    #   零 FourCC     ('[0][0][0][0]' = Matroska 根本没有标签)
+    # 详见 codec_tag_display()。
     audio_codec_tag = 'N/A'
     if audio_stream is not None:
-        raw_tag = (audio_stream.get('codec_tag_string') or '').strip()
-        if raw_tag and raw_tag != '[0][0][0][0]':
-            audio_codec_tag = raw_tag
+        audio_codec_tag = codec_tag_display(
+            audio_stream.get('codec_tag'),
+            audio_stream.get('codec_tag_string'),
+            codec_name=audio_codec,
+            profile=audio_stream.get('profile') or '',
+            is_mpegts='mpegts' in (fmt.get('format_name') or ''),
+        )
 
     # 音频采样率 (Hz -> kHz)
     sample_rate_hz = 0.0
@@ -1049,6 +1055,69 @@ def parse_video_info(
         color_primaries=color_primaries,  # NEW
         color_transfer=color_transfer,  # NEW
     )
+
+
+# MPEG-TS 的 codec tag **不是 FourCC**, 是 PMT 里的 stream_type (一个数字)。
+# ffprobe 把它当 FourCC 逐字节打出来 → '[15][0][0][0]' 这种没法看的东西。
+#
+# MediaInfo 的写法 (用户 2026-12-08 报的): 视频 '27' (H.264), 音频
+# '15-2' —— '<stream_type>' + (AAC 的 AOT)。AAC 的 AOT 从 ffprobe 的
+# `profile` 拿 (LC=2 / Main=1 / SSR=3 / LTP=4 / HE-AAC=5 / HE-AACv2=29 …)。
+_AAC_AOT_BY_PROFILE = {
+    'Main': 1, 'LC': 2, 'SSR': 3, 'LTP': 4, 'Scalable': 6,
+    'HE-AAC': 5, 'HE-AACv2': 29,
+    'ER AAC LC': 17, 'ER AAC LD': 19, 'ER AAC ELD': 23, 'USAC': 42,
+}
+
+
+def codec_tag_display(codec_tag, codec_tag_string, codec_name='',
+                      profile='', is_mpegts=False) -> str:
+    """把 ffprobe 的 codec tag 变成**人能看懂**的字符串。
+
+    ffprobe 的 `codec_tag_string` 是把 tag 的 4 个字节逐个打出来, 不可打印
+    的字节写成 '[n]' → 三种情况:
+
+    | 形态 | 含义 | 本函数返回 |
+    |---|---|---|
+    | `'ipcm'` / `'mp4a'` / `'sowt'` | 真的 FourCC | 原样 |
+    | `'[15][0][0][0]'` | **数字编号**, 不是 FourCC (MPEG-TS 的 stream_type 就是) | 按容器翻译 (见下) |
+    | `'[0][0][0][0]'` / 空 | **没有标签** (Matroska 等) | `'N/A'` |
+
+    数字编号的翻译:
+    - **MPEG-TS** → MediaInfo 的写法: `'<stream_type>'` (AAC 再接 AOT,
+      如 `'15-2'`)。stream_type 取自 `codec_tag` 这个整数 (0x0F → 15)。
+    - 其它容器 → 退化成十进制数字 (至少不是 '[15][0][0][0]' 这种噪音)。
+
+    参数 `codec_tag` 是 ffprobe 的**整数** tag (`codec_tag=0x000f`),
+    `codec_tag_string` 是它的字符串形式; 两者都给才判断得准。
+    """
+    raw = (codec_tag_string or '').strip()
+    if raw and '[' not in raw:
+        return raw                       # 真的 FourCC → 原样
+    # 到这里 = 「不是 FourCC」→ 数字编号, 或者压根没有标签
+    # ⚠️ ffprobe 的 JSON 里 `codec_tag` 是**十六进制字符串** ('0x000f'),
+    # 不是整数 → int(x, 0) 才能吃下 ('0x' 前缀自动识别); 直接 int('0x000f')
+    # 会 ValueError。
+    if isinstance(codec_tag, str):
+        try:
+            number = int(codec_tag, 0)
+        except ValueError:
+            number = 0
+    else:
+        try:
+            number = int(codec_tag or 0)
+        except (TypeError, ValueError):
+            number = 0
+    if not number:
+        return 'N/A'                      # Matroska 之类: 没有标签
+    if is_mpegts:
+        text = str(number)                # stream_type (0x0F → 15)
+        if codec_name == 'aac':
+            aot = _AAC_AOT_BY_PROFILE.get(profile)
+            if aot:
+                text += f'-{aot}'
+        return text
+    return str(number)
 
 
 def _cell_fg(info: VideoInfo, key: str) -> str | None:
