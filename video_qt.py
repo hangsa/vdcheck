@@ -4034,7 +4034,8 @@ class ScanWorker(QObject):
                  parent=None):
         super().__init__(parent)
         self._kind = kind                 # 'dir' | 'files'
-        self._payload = payload           # ('dir', (目录, 递归)) 或 ('files', [路径])
+        # payload: ('dir', (目录, 递归)) 或 ('files', (文件列表, 锚点目录))
+        self._payload = payload
         self._bitrate_std = bitrate_std
         self._sample_rate_std = sample_rate_std
         self._cancel = cancel_event
@@ -4053,9 +4054,12 @@ class ScanWorker(QObject):
             files = scan_video_files(directory, recursive)
             base_path = directory
         else:
-            files = list(self._payload)
-            # 拖进来的文件: 相对路径锚在**第一个文件**所在目录
-            base_path = os.path.dirname(files[0]) if files else '.'
+            # 拖进来的文件: 相对路径锚在**锚点目录** (拖文件夹时 = 那个
+            # 文件夹的父目录, 见 MainWindow._on_file_drop)
+            files, base_path = self._payload
+            files = list(files)
+            if not base_path:
+                base_path = os.path.dirname(files[0]) if files else '.'
         total = len(files)
         self._stats.total_files = total
         if self._kind == 'files':
@@ -4237,6 +4241,12 @@ class MainWindow(QMainWindow):
         self._scan_payload: list[str] | None = None
         # 拖拽留下的文件列表 (None = 扫路径框里的整个目录)
         self._selected_files: list[str] | None = None
+        # 拖拽那批文件的**相对路径锚点** (= 路径框里那个目录)。
+        # 拖**文件夹**时它是那个文件夹的**父目录** (2026-12-10 用户要求):
+        # 标题显示 './第1集/a.mp4' 而不是 './a.mp4', 「拼接文件夹」改名也才
+        # 拿得到 '第1集-' 前缀。跟 _selected_files **同生共死**。
+        self._selected_base = ''
+        self._scan_base = ''                   # 这一轮用的锚点 (继续时比对)
         # 达标数增量维护 (避免每次插入都全量 sum)
         self._passed_count = 0
         self._stats = ScanStats()
@@ -4505,6 +4515,7 @@ class MainWindow(QMainWindow):
         if self._suppress_path_trace:
             return
         self._selected_files = None
+        self._selected_base = ''
 
     def _sync_derived_paths(self, directory: str) -> None:
         """迁移地址 + 截图地址跟随源目录, 无条件覆盖。
@@ -4528,6 +4539,7 @@ class MainWindow(QMainWindow):
         folder = self._ask_directory('选择视频文件夹')
         if folder:
             self._selected_files = None
+            self._selected_base = ''
             self._set_path(folder)
             self._sync_derived_paths(folder)
 
@@ -4634,7 +4646,9 @@ class MainWindow(QMainWindow):
         if kind != self._scan_kind:
             return False
         if kind == 'files':
-            return list(payload or []) == list(self._scan_payload or [])
+            # 锚点变了 → 相对路径变了 → 算「目标变了」→ 从头测
+            return (list(payload or []) == list(self._scan_payload or [])
+                    and self._selected_base == self._scan_base)
         return True
 
     def _start_scan(self) -> None:
@@ -4721,11 +4735,14 @@ class MainWindow(QMainWindow):
         if kind == 'dir':
             worker_payload = (payload, self.recursive_check.isChecked())
         else:
-            worker_payload = payload
+            # 'files' 的 payload = (文件列表, **锚点目录**) —— 相对路径锚在
+            # 那里 (拖文件夹时 = 那个文件夹的父目录)
+            worker_payload = (payload, self._selected_base)
         # 记下「这一轮扫的是谁」—— 继续时要确认还是**同一批**文件
         self._scan_directory = self.path_edit.text().strip()
         self._scan_kind = kind
         self._scan_payload = list(payload) if kind == 'files' else None
+        self._scan_base = self._selected_base if kind == 'files' else ''
         self._worker = ScanWorker(kind, worker_payload, bitrate_std,
                                   sample_rate_std, self._round_cancel,
                                   self._stats,
@@ -4865,6 +4882,7 @@ class MainWindow(QMainWindow):
         # 那是理解反了 (用户原话: 「清除记录后再点击开始检测, 应该检测
         # 文件路径中所有的文件 (即使上次是拖拽添加的文件)」)。
         self._selected_files = None
+        self._selected_base = ''
         self.set_status('已清除记录', with_counts=True)
 
     # ---- 定点截图 (弹窗本身是 Task 6) ----
@@ -5072,27 +5090,47 @@ class MainWindow(QMainWindow):
             self._show_error('采样率标准必须为正数。')
             return
 
-        # 只按扩展名过滤: 拖进来的**目录**不生效 (产品文档 §6 #33),
-        # 非视频扩展名的文件静默跳过
-        video_files = [f for f in files
-                       if os.path.splitext(f)[1].lower() in VIDEO_EXTENSIONS]
+        # 拖进来的可能是**文件**, 也可能是**文件夹** (2026-12-10 用户要求):
+        # 拖文件夹 = 收它下面的视频文件 (递归), 自动勾上「子文件夹」,
+        # 路径框填**那个文件夹的当前文件夹** (它的父目录)。
+        video_files: list[str] = []
+        dropped_dirs: list[str] = []
+        for f in files:
+            if os.path.isdir(f):
+                dropped_dirs.append(f)
+            elif os.path.splitext(f)[1].lower() in VIDEO_EXTENSIONS:
+                video_files.append(f)
+        if dropped_dirs:
+            # 递归收它下面的视频文件 (用户 2026-12-10 选的: 含子文件夹)
+            for d in dropped_dirs:
+                video_files.extend(scan_video_files(d, True))
+            # 「子文件夹」自动勾上 —— 这次**就是**含子文件夹的
+            self.recursive_check.setChecked(True)
         if not video_files:
             self._show_info('没有找到视频文件。')
             return
 
-        # 路径框填第一个被拖入文件所在目录 (不含文件名), 迁移地址 + 截图地址
-        # 跟随该目录。用 _set_path: 拖拽是程序自己填路径框, 不能触发
-        # 「用户改过路径 → 丢弃文件列表」那条。
-        directory = os.path.dirname(video_files[0])
+        # 路径框填: 拖了**文件夹** → 它的**父目录** (那个文件夹的「当前
+        # 文件夹」); 只拖了文件 → 第一个被拖入文件所在目录 (不含文件名)。
+        # 迁移地址 + 截图地址跟随该目录。用 _set_path: 拖拽是程序自己填
+        # 路径框, 不能触发「用户改过路径 → 丢弃文件列表」那条。
+        if dropped_dirs:
+            directory = os.path.dirname(dropped_dirs[0])
+        else:
+            directory = os.path.dirname(video_files[0])
         # 用 os.path.normpath 归一化 (Windows 上给 'D:\work', macOS/Linux
         # 上给 '/var/...') —— 之前是 `replace('/', '\\')`, 在 Windows 上
         # 是为了把正斜杠换成反斜杠, 但在 macOS/Linux 上会把 '/var/...'
         # 改成 '\var\...' —— **路径直接失效** (点开始检测就报
         # 「请输入有效的文件夹路径」, 拖拽扫描后清记录再扫还会说没找到文件)
-        self._set_path(os.path.normpath(directory))
+        directory = os.path.normpath(directory)
+        self._set_path(directory)
         self._sync_derived_paths(directory)
         # 记下拖入的具体文件 —— 拖拽是唯一的选文件入口
         self._selected_files = video_files
+        # 相对路径的**锚点** = 路径框里那个目录 (拖文件夹时 = 它的父目录)
+        # → 标题显示 './第1集/a.mp4', 「拼接文件夹」改名得到 '第1集-a.mp4'
+        self._selected_base = directory
 
         self._begin_scan('files', video_files, bitrate_std, sample_rate_std)
 
