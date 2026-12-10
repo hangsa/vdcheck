@@ -40,7 +40,8 @@ from video_core import (
     detect_hw_backends,
     download_poster,
     extract_frame, format_title, guess_clipname_column, guess_link_columns,
-    guess_partname_column, is_reverse_token, match_snapshots, parse_threshold,
+    guess_partname_column, is_reverse_token, match_snapshots, moved_file_name,
+    parse_threshold,
     parse_time_token, parse_video_info, poster_default_dir,
     read_tabular_document, run_ffprobe, run_ffprobe_many,
     scan_existing_snapshots,
@@ -4174,9 +4175,12 @@ class MainWindow(QMainWindow):
         # v4.3 抬的 (定点截图新增「删除时间点」与「逆时间点」);
         # v4.4 抬的 (定点截图新增「清除截图」);
         # v4.5 抬的 (2026-11-30: 定点截图新增「使用 GPU」+ 两条路都改成并行
-        # + 「下载海报」入口隐藏 + 「清除记录」「定点截图」右移 100px)。
+        # + 「下载海报」入口隐藏 + 「清除记录」「定点截图」右移 100px);
+        # v1.5.1 抬的 (2026-12-10: 迁移地址栏新增「拼接文件夹」勾选项 +
+        # 移动时按子文件夹名重命名)。⚠️ 版本号按**用户指定**的字面值写
+        # (比 v4.5 低) —— 别自作主张改成 v4.6。
         # 改这里要同时改产品文档 §4.1 与 CHANGELOG 的对应条目。
-        self.setWindowTitle('视频检测v4.5')
+        self.setWindowTitle('视频检测v1.5.1')
         # 1440 而不是 1280: 列宽总和 1382px (45 序号 + 1337 数据列), 1280 的窗口装不下
         # → 主表格会出现横向滚动条。1440 装得下 (可用 ~1428px, 余量 46px)。
         # 代价: 1366px 宽的笔记本屏幕放不下 (用户 2026-10-29 知情选定)。
@@ -4363,6 +4367,13 @@ class MainWindow(QMainWindow):
         browse_dest_btn = QPushButton('浏览')
         browse_dest_btn.clicked.connect(self._browse_dest)
         row3.addWidget(browse_dest_btn)
+
+        # 「拼接文件夹」(2026-12-10 用户要求): 勾上以后, **移动**时把文件名
+        # 前面拼上「所属子文件夹名-」(第1集-a.mp4)。**默认不勾** —— 改名是
+        # 破坏性的, 不能默认开。
+        self.prefix_folder_check = QCheckBox('拼接文件夹')
+        self.prefix_folder_check.setChecked(False)
+        row3.addWidget(self.prefix_folder_check)
 
         move_btn = QPushButton('移动达标文件')
         move_btn.clicked.connect(self._move_passing_files)
@@ -4960,11 +4971,17 @@ class MainWindow(QMainWindow):
             self._show_error(f"无法创建目标目录:\n{e}")
             return
 
+        # 「拼接文件夹」勾上 → 目标文件名前面拼上「所属子文件夹名-」
+        # (2026-12-10 用户要求)。**只影响移动时的目标名**, 表格里显示的
+        # 还是原名 (移动后表格本来就不刷新, 见产品文档 §6 #22)。
+        prefix_folder = self.prefix_folder_check.isChecked()
+
         moved = 0
         failed_list = []
         for info in infos:
             try:
-                dest_path = self._get_unique_dest(info.full_path, dest_dir)
+                name = moved_file_name(info, prefix_folder)
+                dest_path = self._get_unique_dest(info.full_path, dest_dir, name)
                 shutil.move(info.full_path, dest_path)
                 moved += 1
             except (OSError, shutil.Error) as e:
@@ -4977,13 +4994,17 @@ class MainWindow(QMainWindow):
         self._show_move_result(msg)
 
     @staticmethod
-    def _get_unique_dest(src_path: str, dest_dir: str) -> str:
+    def _get_unique_dest(src_path: str, dest_dir: str,
+                         new_name: str | None = None) -> str:
         """获取不重复的目标路径。
+
+        `new_name` = 目标文件名 (「拼接文件夹」时是加了前缀的); 省略时用
+        源文件名。
 
         重名时链式加后缀 (a_1.mp4 → a_1_1.mp4) —— 审计后接受的现状
         (产品文档 §6 #23 / §8 #5)。
         """
-        filename = os.path.basename(src_path)
+        filename = new_name or os.path.basename(src_path)
         dest = os.path.join(dest_dir, filename)
         if not os.path.exists(dest):
             return dest

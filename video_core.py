@@ -248,6 +248,58 @@ def format_title(info: VideoInfo) -> str:
     return f"{rel}/{info.title}"
 
 
+def _split_path(path: str) -> tuple[str, str]:
+    """把路径拆成 (目录, 文件名) —— **两种分隔符都认**。
+
+    `os.path` 在 macOS 上**不认 '\\'** → 拿 Windows 路径
+    ('D:\\videos\\a.mp4') 求 basename 时, 整条路径都变成「文件名」。
+    代码在 Windows 上跑、测试在 macOS 上跑 → 这里自己拆 (跟
+    `format_title` 用 ntpath 是同一个理由)。
+    """
+    p = path.replace('\\', '/').rstrip('/')
+    if '/' not in p:
+        return '', p
+    head, tail = p.rsplit('/', 1)
+    return head, tail
+
+
+def folder_name_for(info: VideoInfo) -> str:
+    """文件「所属子文件夹名」—— 相对**扫描根**的那一段的最后一级。
+
+    扫描根/第1集/a.mp4        → '第1集'
+    扫描根/剧/第1集/a.mp4     → '第1集'   (多层时取最后一级)
+    扫描根/a.mp4              → ''        (根目录下没有子文件夹)
+
+    ⚠️ `rel_path` 是**目录**(不含文件名), 跨盘符时它被设成**含文件名的**
+    全路径 (见 parse_video_info) —— 那种情况取它所在目录的名字。
+    """
+    rel = info.rel_path.rstrip('/\\')
+    if rel in ('', '.'):
+        return ''
+    if ntpath.isabs(rel):
+        # 跨盘符: rel_path 是含文件名的全路径 → 取它的目录名
+        return _split_path(_split_path(rel)[0])[1]
+    # './剧/第1集' → '第1集'
+    return rel.replace('\\', '/').rstrip('/').split('/')[-1]
+
+
+def moved_file_name(info: VideoInfo, prefix_folder: bool) -> str:
+    """移动到目标目录时用的**文件名** (不含目录)。
+
+    `prefix_folder` = 界面上的「拼接文件夹」勾选项 (默认不勾):
+      勾上 → 在文件名前面拼上「所属子文件夹名-」
+          扫描根/第1集/a.mp4 → '第1集-a.mp4'
+      不勾 / 没有子文件夹 → 原名 'a.mp4'
+    """
+    filename = _split_path(info.full_path)[1]
+    if not prefix_folder:
+        return filename
+    folder = folder_name_for(info)
+    if not folder:
+        return filename
+    return f'{folder}-{filename}'
+
+
 def truncate_text(text: str, col_width: int, measure: Callable[[str], int]) -> str:
     """按像素宽截断文本并加省略号。max_width = col_width - 10 (扣 padx + bd)。
 
