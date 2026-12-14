@@ -298,8 +298,8 @@ def _run() -> int:
           f"got={win.status_bar.currentMessage()!r}")
 
     # ---- Row 2 的按钮次序 (2026-11-03 / 2026-11-04 用户要求) ----
-    section("Row 2: 「定点截图」在「清除记录」之后, 「下载海报」已隐藏")
-    check("「定点截图」在「清除记录」**右边**",
+    section("Row 2: 「定帧截图」在「清除记录」之后, 「下载海报」已隐藏")
+    check("「定帧截图」在「清除记录」**右边**",
           win.snapshot_btn.x() > win.clear_btn.x(),
           f"snapshot_x={win.snapshot_btn.x()} clear_x={win.clear_btn.x()}")
     # 2026-11-28 (用户要求): 「下载海报」入口**隐藏** —— 代码**保留**
@@ -309,19 +309,19 @@ def _run() -> int:
           f"visible={win.poster_btn.isVisible()}")
     check("「下载海报」按钮还在 (代码没删)",
           win.poster_btn is not None and win.poster_btn.text() == '下载海报')
-    # 2026-11-30 (用户要求): 「清除记录」与「定点截图」一起**往右移 100px**
+    # 2026-11-30 (用户要求): 「清除记录」与「定帧截图」一起**往右移 100px**
     # → 行尾右边距 272 → 172 → 两个按钮整体右移 100。
-    # ⚠️ **视觉对齐被有意打破**了 —— 原本行尾最右的可见按钮(「定点截图」)的
+    # ⚠️ **视觉对齐被有意打破**了 —— 原本行尾最右的可见按钮(「定帧截图」)的
     #    右边缘与 Row 1 路径框右边缘对齐 (那是 272px 这个历史值的用意),
     #    现在右移了 100px → **不再对齐**。这是用户明确要求的, 不是回归。
-    check("「清除记录」与「定点截图」已**右移 100px** "
+    check("「清除记录」与「定帧截图」已**右移 100px** "
           "(不再与路径框右边缘对齐)",
           win.snapshot_btn.geometry().right()
           - win.path_edit.geometry().right() > 60,
           f"snapshot_right={win.snapshot_btn.geometry().right()} "
           f"path_right={win.path_edit.geometry().right()} "
           f"差={win.snapshot_btn.geometry().right() - win.path_edit.geometry().right()}")
-    check("「定点截图」与「清除记录」紧挨着 (中间没有大空隙)",
+    check("「定帧截图」与「清除记录」紧挨着 (中间没有大空隙)",
           win.snapshot_btn.x() - win.clear_btn.x() < 120,
           f"gap={win.snapshot_btn.x() - win.clear_btn.x()}")
 
@@ -941,11 +941,11 @@ def _run() -> int:
     snap_dir = winS.snapshot_dest
     check("派生路径阶段截图目录还不存在",
           not os.path.isdir(snap_dir), f"path={snap_dir!r}")
-    # 「定点截图」按钮自己**不建**目录 —— 建目录是弹窗里「开始截图」那一步
+    # 「定帧截图」按钮自己**不建**目录 —— 建目录是弹窗里「开始截图」那一步
     winS._show_info = lambda text: None
     winS.open_snapshot_dialog = lambda: None      # 桩掉弹窗: 免得测试里弹模态 exec()
     winS._on_snapshot_btn_click()
-    check("点「定点截图」不建目录 (归弹窗里的「开始截图」建)",
+    check("点「定帧截图」不建目录 (归弹窗里的「开始截图」建)",
           not os.path.isdir(snap_dir), f"path={snap_dir!r}")
     winS.ensure_snapshot_dir()
     check("ensure_snapshot_dir() 建目录",

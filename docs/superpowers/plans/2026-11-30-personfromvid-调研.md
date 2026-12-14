@@ -88,7 +88,7 @@ if device == "auto":
 
 ### 2.5 对比 vdcheck 现在的处境
 
-有意思的是 —— **vdcheck 的「定点截图」和 PersonFromVid 的抽帧是同一个瓶颈**，
+有意思的是 —— **vdcheck 的「定帧截图」和 PersonFromVid 的抽帧是同一个瓶颈**，
 而且我们**已经解决了一半**：
 
 - vdcheck 用 **ffmpeg** 抽帧，能精确控制 `-ss` 的位置（输入 seek / 输出 seek）

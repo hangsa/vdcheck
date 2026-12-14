@@ -53,7 +53,7 @@
 
 - 主窗口（`VideoCheckerApp`）
 - 主表格（`VideoGridView` → `QAbstractTableModel` + `QTableView`）
-- 定点截图弹窗（`SnapshotProgressDialog`）
+- 定帧截图弹窗（`SnapshotProgressDialog`）
 - 放大查看窗口（`EnlargeDialog`）
 - 自绘 Tooltip（**删掉**，改用 Qt 内置）
 - 线程模型（queue + 100ms 轮询 → `QThread` + 信号）
@@ -310,7 +310,7 @@ def truncate_text(text: str, col_width: int, measure: Callable[[str], int]) -> s
 
 ---
 
-## 6. 定点截图弹窗
+## 6. 定帧截图弹窗
 
 ### 6.1 网格
 
@@ -347,7 +347,7 @@ Qt 版：delegate 持有 `QPixmap`（320px）；放大窗口从磁盘 `QImage` �
 
 - 布局：QGridLayout / QVBoxLayout，控件与文案完全照搬产品文档 §4.1
 - 「清除记录」的 `padx=(0, 272)` 硬编码 → 改成**布局对齐**（stretch/spacer），视觉一致但不再有魔数
-- 「定点截图」按钮在 `kHz` 标签右侧 ✅
+- 「定帧截图」按钮在 `kHz` 标签右侧 ✅
 - 状态栏：QStatusBar，凹陷边框用 `QFrame` + `setStyleSheet`；**一行文字**，中间态只显示进度文字，终态追加统计 ✅
 - 拖拽：`setAcceptDrops(True)` + `dragEnterEvent` / `dropEvent`
 - 快捷键：仅 `<Control-o>` → 浏览文件夹 ✅
@@ -473,7 +473,7 @@ Windows 上：扫 200 个文件 → 最小化 → 从任务栏恢复 → **表�
 | **P1** | 抽 `video_core.py`（15 个逐字搬 + 2 个小改）+ 修 `run_ffprobe` 平台守卫 + 阈值 `inf/nan` 校验。**GUI 一行不动** | **12 个断言脚本一行不改、全部仍全绿**（P1 阶段 GUI 还是 Tk，脚本测的还是 Tk 结构；`video_checker.py` 重新导出 core 的名字） |
 | **P2** | 写 `VideoTableModel` + `QTableView`（含着色、排序、列宽、tooltip）+ 改写表格相关断言 + **删掉自绘 `Tooltip` 类** | 表格相关断言全绿；Tk 表格代码删除 |
 | **P3** | 主窗口迁移（布局、状态栏、按钮态、拖拽、派生路径、目录按需创建）+ **删掉 `_parse_drop_data`** 与它的断言脚本，换成 Qt URL 解析断言 | 主窗口相关断言全绿；人工比对界面 |
-| **P4** | 定点截图弹窗 + 放大窗口 | 截图相关断言全绿 |
+| **P4** | 定帧截图弹窗 + 放大窗口 | 截图相关断言全绿 |
 | **P5** | 打包（spec + build.bat）+ Windows 实测（黑屏、exe 体积） | Windows 上人工验收清单全过 |
 
 **P1 是关键**：它不动任何界面行为，却把「不能改的部分」和「要重写的部分」切开 —— **P1 结束时 12 个断言脚本仍然一行不改全绿**，说明这次拆分没有引入任何行为变化。后面每一步都有机器可读的回归保护。

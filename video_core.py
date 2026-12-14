@@ -307,7 +307,7 @@ def truncate_text(text: str, col_width: int, measure: Callable[[str], int]) -> s
     Qt 侧传 QFontMetrics.horizontalAdvance —— 截断口径因此完全一致,
     且这个函数不需要建 GUI 就能测。
 
-    提到模块级是因为主网格和定点截图弹窗都要用同一套截断规则。
+    提到模块级是因为主网格和定帧截图弹窗都要用同一套截断规则。
 
     快路径：按最宽字符估算宽度，若确定能装下就跳过 measure（绝大多数 cell 走这里）。
     慢路径：measure 验证 + 二分查找前缀长度。
@@ -967,7 +967,7 @@ def parse_video_info(
         # 分母为 0 ('0/0') 不会抛异常, 只是算不出帧率
         fps = float(num) / float(den) if float(den) != 0 else 0.0
         # 帧率 <= 0 (含 '0/0' / '0/1' / 负数) 一律显示 N/A: 显示 '0.00'
-        # 会让用户以为视频真的 0 帧, 而实测这类视频在定点截图弹窗里每个
+        # 会让用户以为视频真的 0 帧, 而实测这类视频在定帧截图弹窗里每个
         # 时间点都抽帧失败 (parse_time_token 对 fps<=0 抛 ValueError)。
         # frame_rate_fps 仍是 0.0, 排序和抽帧的拒绝行为都不变。
         frame_rate = format_frame_rate(fps) if fps > 0 else "N/A"

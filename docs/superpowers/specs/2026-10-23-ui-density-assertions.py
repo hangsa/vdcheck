@@ -12,7 +12,7 @@
 对应的语义改测 Qt 模型, 见
 `docs/superpowers/specs/2026-10-27-qt-table-assertions.py`。
 
-**定点截图弹窗的小节也迁走了** (2026-10-27, 同一个 Tk → Qt 重构):
+**定帧截图弹窗的小节也迁走了** (2026-10-27, 同一个 Tk → Qt 重构):
 横向滚动 / 表头与数据列对齐 / 空文件列表 / 标题限宽 / 缩略图只留 320px /
 滚轮绑定 —— 前五项对应的语义见
 `docs/superpowers/specs/2026-10-27-qt-snapshot-assertions.py`;

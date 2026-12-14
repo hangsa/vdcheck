@@ -478,13 +478,13 @@ check('面板参数: 采样 1 帧/秒 (默认)',
       abs(_dlg._poster_panel.sample_spin.value() - 1.0) < 1e-9)
 
 # --- 切模式 ---
-check('初始是定点截图模式', _dlg._poster_mode == 'snapshot')
+check('初始是定帧截图模式', _dlg._poster_mode == 'snapshot')
 _dlg._on_poster_mode()
 check('切到海报模式', _dlg._poster_mode == 'poster')
 check('窗口标题变成「人物海报」', _dlg.windowTitle() == '人物海报',
       f"got={_dlg.windowTitle()!r}")
-check('按钮文案变成「返回定点截图」',
-      _dlg.poster_btn.text() == '返回定点截图',
+check('按钮文案变成「返回定帧截图」',
+      _dlg.poster_btn.text() == '返回定帧截图',
       f"got={_dlg.poster_btn.text()!r}")
 check('stack 切到海报面板', _dlg.stack.currentIndex() == 1)
 check('时间点那行藏起来了',
@@ -495,8 +495,8 @@ check('「开始截图」藏起来了',
       not _dlg.action_btn.isVisibleTo(_dlg))
 
 _dlg._on_poster_mode()
-check('切回定点截图模式', _dlg._poster_mode == 'snapshot')
-check('窗口标题回到「定点截图」', _dlg.windowTitle() == '定点截图')
+check('切回定帧截图模式', _dlg._poster_mode == 'snapshot')
+check('窗口标题回到「定帧截图」', _dlg.windowTitle() == '定帧截图')
 check('时间点那行回来了',
       _dlg._tp_container.isVisibleTo(_dlg))
 check('「开始精选」又藏了',

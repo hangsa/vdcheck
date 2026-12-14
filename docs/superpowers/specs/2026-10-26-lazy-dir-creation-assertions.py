@@ -152,7 +152,7 @@ def main() -> int:
     # ================= 3. 建目录的那个口子 (ensure_snapshot_dir) =================
     section("ensure_snapshot_dir() 才建 snapshot 目录")
     # 这一节验的是**建目录的那个口子** (ensure_snapshot_dir), 不是
-    # 「点『开始截图』按钮」—— 那个按钮在定点截图弹窗里, 是 Task 6 的
+    # 「点『开始截图』按钮」—— 那个按钮在定帧截图弹窗里, 是 Task 6 的
     # 活儿。按钮 → 这个口子的接线由 Task 6 验 (qt-main 里那条
     # 「截图目录只由 ensure_snapshot_dir() 建」是给它立的规矩)。
     snap_dir = snap_expect(picked)

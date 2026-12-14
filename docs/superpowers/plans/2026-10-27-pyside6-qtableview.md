@@ -22,7 +22,7 @@
 - **`truncate_text` 的口径不变**：`max_width = col_width - 10`、省略号是三个 ASCII 点 `...`、快路径估算 ASCII 7px/字符 + CJK 14px/字符。字体度量抽象成 `measure: Callable[[str], int]`。
 - **只有 `title` 列左对齐，其余全部居中。**（早期设计稿写的是右对齐，以现码为准。）
 - **排序箭头是表头文字后缀**（`码率(kbps) ▲`），**不用** `QHeaderView.setSortIndicator`；加完箭头再按列宽截断。
-- **两处着色刻意不同**：主表格只红失败列；定点截图弹窗的**标题格整格红字**。
+- **两处着色刻意不同**：主表格只红失败列；定帧截图弹窗的**标题格整格红字**。
 - **目录按需创建**：扫描/浏览阶段绝不建 `snapshot` / `checked`；点「开始截图」/「移动」才建。
 - **移动顺序 = 插入序**（不是排序序）：app 侧保留一份插入序的列表专供移动用。
 - **只有 `<Control-o>` 一个快捷键。**
@@ -49,7 +49,7 @@
 |---|---|---|
 | `video_core.py` | 纯逻辑：ffprobe 调用、解析、扫描、格式化、着色规则、排序辅助 | **新建**（P1） |
 | `video_checker_tk.py` | 现行 Tkinter GUI（重构期间的对照与回归基线） | **新建**（P2 移入）→ P9 删除 |
-| `video_qt.py` | 新 Qt GUI：表格模型 + 主窗口 + 定点截图弹窗 + 放大窗口 | **新建**（P2 起） |
+| `video_qt.py` | 新 Qt GUI：表格模型 + 主窗口 + 定帧截图弹窗 + 放大窗口 | **新建**（P2 起） |
 | `video_checker.py` | 入口：重新导出 `video_core` 的名字（供断言脚本）+ 调 `video_qt.main()` | P1 改（重新导出）→ P9 换成 Qt 入口 |
 | `docs/产品文档.md` | 框架无关的行为规格 | 已完成 |
 | `docs/superpowers/specs/2026-10-27-pyside6-qtableview-design.md` | 重构设计 | 已完成 |
@@ -116,7 +116,7 @@ def truncate_text(text: str, col_width: int, measure: Callable[[str], int]) -> s
     Qt 侧传 QFontMetrics.horizontalAdvance —— 截断口径因此完全一致,
     且这个函数不需要建 GUI 就能测。
 
-    提到模块级是因为主网格和定点截图弹窗都要用同一套截断规则。
+    提到模块级是因为主网格和定帧截图弹窗都要用同一套截断规则。
     """
     max_width = max(0, col_width - 10)
     has_cjk = any(ord(c) >= 0x80 for c in text)
@@ -1162,7 +1162,7 @@ Co-Authored-By: Claude <noreply@anthropic.com>
 
 ---
 
-### Task 6: Qt 定点截图弹窗 + 放大窗口
+### Task 6: Qt 定帧截图弹窗 + 放大窗口
 
 **Files:**
 - Modify: `video_qt.py`
@@ -1202,7 +1202,7 @@ Co-Authored-By: Claude <noreply@anthropic.com>
 
 ```bash
 git add video_qt.py docs/superpowers/specs/2026-10-27-qt-snapshot-assertions.py
-git commit -m "feat(qt): 定点截图弹窗 + 放大窗口
+git commit -m "feat(qt): 定帧截图弹窗 + 放大窗口
 
 网格用 QTableView + 自定义 delegate 画 QPixmap, 不用 QTableWidget
 (每格一个 QLabel) —— 表格区不留子窗口。

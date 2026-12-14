@@ -461,7 +461,7 @@ class TruncatingDelegate(QStyledItemDelegate):
 
 
 # ================================================================
-# 定点截图 (Task 6)
+# 定帧截图 (Task 6)
 # ================================================================
 #
 # 行为基准: 产品文档 §3.5 与旧版的 SnapshotProgressDialog / EnlargeDialog。
@@ -558,7 +558,7 @@ class CellState:
 
 
 class SnapshotGridModel(QAbstractTableModel):
-    """定点截图网格的模型: 行 = 文件, 列 = 序号 + 标题 + N 个时间点。
+    """定帧截图网格的模型: 行 = 文件, 列 = 序号 + 标题 + N 个时间点。
 
     初始只有序号 + 标题两列 —— 时间点列在「开始截图」时按 N 个时间点重建
     (与现状一致)。
@@ -731,7 +731,7 @@ class SnapshotGridModel(QAbstractTableModel):
 
 
 class SnapshotDelegate(QStyledItemDelegate):
-    """定点截图网格的 delegate —— **自己画 QPixmap**。
+    """定帧截图网格的 delegate —— **自己画 QPixmap**。
 
     不用 QTableWidget (每格一个 QLabel): 表格区不留子窗口。
 
@@ -1138,7 +1138,7 @@ class EnlargeDialog(QDialog):
             # ⚠️ **大图要缩到屏幕放得下** (2026-12-05): 「人物海报」放大看
             # 的是**原分辨率**的图 (4K 就是 3840x2160, 竖屏 1080x1920) ——
             # 直接塞进 QLabel 会把弹窗撑到屏幕外, 图还被裁掉。
-            # 定点截图那边是 640px 的小图, 缩放是空操作, 行为不变。
+            # 定帧截图那边是 640px 的小图, 缩放是空操作, 行为不变。
             max_w, max_h = self._fit_size()
             if (self._pixmap.width() > max_w
                     or self._pixmap.height() > max_h):
@@ -1687,9 +1687,9 @@ def strip_last_component(path: str) -> str:
 
 
 class PosterPanel(QWidget):
-    """「人物海报」模式的面板 —— 装在定点截图弹窗里 (2026-12-02)。
+    """「人物海报」模式的面板 —— 装在定帧截图弹窗里 (2026-12-02)。
 
-    和定点截图**共用一个弹窗**: 视频列表是同一份 (`self._files`),
+    和定帧截图**共用一个弹窗**: 视频列表是同一份 (`self._files`),
     切换模式不用重新选文件。用户在两种模式之间可以来回切。
 
     面板内容:
@@ -1923,7 +1923,7 @@ class PosterPanel(QWidget):
         lbl.setFixedSize(self.PREVIEW_W, self.PREVIEW_H)
         lbl.setAlignment(Qt.AlignCenter)
         lbl.setStyleSheet('QLabel { background: #2a2a2a; color: #888; }')
-        # 点击 → 放大 (和定点截图的格子一个交互)
+        # 点击 → 放大 (和定帧截图的格子一个交互)
         lbl.mousePressEvent = self._make_click_handler(row, slot)
         return lbl
 
@@ -1994,11 +1994,11 @@ class PosterPanel(QWidget):
         self._refresh_slots()
         self._update_pending_hint()
         # ⚠️ **轮询定时器得自己开** (2026-12-05 修): 它是**弹窗**的, 由
-        #    定点截图那条路 (`_start_snap`) 和「查看已有截图」那条路
+        #    定帧截图那条路 (`_start_snap`) 和「查看已有截图」那条路
         #    (`_on_view_existing`) 负责 start/stop —— 人物海报这条路
         #    以前**没人开** → 消息永远不被消费 → 图是出出来了 (worker
         #    自己跑), 但状态行一直停在「正在分析…0%」、预览格一直空着。
-        #    而只要用户先跑过一次定点截图, 那个定时器已经被 stop 掉了
+        #    而只要用户先跑过一次定帧截图, 那个定时器已经被 stop 掉了
         #    → 人物海报的状态**永远**不动。
         self._dialog._poll_timer.start()
         # 参数在**开跑那一刻**就定死了 (worker 拿的是快照) → 跑的过程中
@@ -2178,7 +2178,7 @@ class PosterPanel(QWidget):
 
 
 class SnapshotDialog(QDialog):
-    """定点截图弹窗 (模态)。
+    """定帧截图弹窗 (模态)。
 
     布局与现状一致:
       顶部: 截图地址 + 「浏览」+「开始截图」
@@ -2243,7 +2243,7 @@ class SnapshotDialog(QDialog):
         self._existing_cancel = threading.Event()
         self._existing_queue: queue.Queue = queue.Queue(maxsize=20)
         self._existing_thread = None
-        # 「人物海报」模式 (2026-12-02) —— 和定点截图**共用这个弹窗**。
+        # 「人物海报」模式 (2026-12-02) —— 和定帧截图**共用这个弹窗**。
         # _poster_mode = 'snapshot' (默认) | 'poster'
         self._poster_mode = 'snapshot'
         self._poster_panel: PosterPanel | None = None
@@ -2255,7 +2255,7 @@ class SnapshotDialog(QDialog):
         self._poster_stopping = False    # 用户点了「停止」→ 状态行别再跳
         self._poster_pending = False     # 参数改了但还没重跑 (2026-12-06)
 
-        self.setWindowTitle('定点截图')
+        self.setWindowTitle('定帧截图')
         self.setModal(True)
         # 宽度按「3 个时间点的缩略图一屏放得下」算:
         #   序号 45 + 标题 300 + 3 × 时间点列 328 = 1329px
@@ -2308,7 +2308,7 @@ class SnapshotDialog(QDialog):
         self.clear_btn.setEnabled(False)
         row1.addWidget(self.clear_btn)
         # 「人物海报」(2026-12-02): 切到「自动挑出含主要人物、画面干净、
-        # 有美感的画面」的模式。**和定点截图共用这个弹窗** —— 视频列表
+        # 有美感的画面」的模式。**和定帧截图共用这个弹窗** —— 视频列表
         # 是同一份, 切换模式不用重新选文件。
         self.poster_btn = QPushButton('人物海报')
         self.poster_btn.setToolTip(
@@ -2360,7 +2360,7 @@ class SnapshotDialog(QDialog):
         for tok, kind in zip(self._tokens, self._kinds):
             self._add_time_token_entry(tok, kind)
 
-        # === 中间: 网格 (定点截图模式) / 海报面板 (人物海报模式) ===
+        # === 中间: 网格 (定帧截图模式) / 海报面板 (人物海报模式) ===
         #
         # 两个面板**轮流显示** —— 用 QStackedWidget 切, 位置不动。
         self.stack = QStackedWidget()
@@ -2432,7 +2432,7 @@ class SnapshotDialog(QDialog):
         if self._poster_mode == 'poster':
             self._poster_mode = 'snapshot'
             self.stack.setCurrentIndex(0)
-            self.setWindowTitle('定点截图')
+            self.setWindowTitle('定帧截图')
             self.poster_btn.setText('人物海报')
             self.action_btn.setText('开始截图')
             self.action_btn.setVisible(True)
@@ -2444,7 +2444,7 @@ class SnapshotDialog(QDialog):
         self._poster_mode = 'poster'
         self.stack.setCurrentIndex(1)
         self.setWindowTitle('人物海报')
-        self.poster_btn.setText('返回定点截图')
+        self.poster_btn.setText('返回定帧截图')
         self.action_btn.setVisible(False)
         self.poster_action_btn.setVisible(True)
         self._tp_container.setVisible(False)
@@ -2542,9 +2542,9 @@ class SnapshotDialog(QDialog):
     def _stop_poll_if_idle(self) -> None:
         """没有后台任务了就停掉轮询定时器。
 
-        ⚠️ 三条后台路**共用**这一个定时器 (定点截图抽帧 / 查看已有截图 /
+        ⚠️ 三条后台路**共用**这一个定时器 (定帧截图抽帧 / 查看已有截图 /
         人物海报) → 谁收尾谁不能直接停 —— 得先看看**别的**路是不是还在跑
-        (2026-12-05: 人物海报跑着的时候切回定点截图抽帧, 抽帧一收尾就把
+        (2026-12-05: 人物海报跑着的时候切回定帧截图抽帧, 抽帧一收尾就把
         定时器停了 → 人物海报的消息从此没人消费, 状态永远不动)。
         """
         if self._state == 'running' or self._loading_existing:
@@ -3371,7 +3371,7 @@ class SnapshotDialog(QDialog):
 #
 # 三条约定:
 #   1. **读表与下载的逻辑全在 video_core** —— 这里只管界面。
-#   2. 下载跑在**普通后台线程**里 (同定点截图): 关窗 = 取消, 不杀正在
+#   2. 下载跑在**普通后台线程**里 (同定帧截图): 关窗 = 取消, 不杀正在
 #      跑的那一个请求 (产品文档 §6 #27 同一个道理)。
 #   3. 海报目录**按需创建** —— 点「开始下载」时才建 (同截图地址的规矩)。
 
@@ -3535,7 +3535,7 @@ class PosterDialog(QDialog):
       中间: 文档预览 (前 5 行)
       底部: 状态文字 + 进度条
 
-    与「定点截图」弹窗同一形态 (模态 + 底部状态行 + 进度条 + 后台线程),
+    与「定帧截图」弹窗同一形态 (模态 + 底部状态行 + 进度条 + 后台线程),
     差别只有一个: 它吃的不是视频, 是**一份文档** —— 所以不依赖扫描结果。
     """
 
@@ -4175,11 +4175,11 @@ class MainWindow(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         # 版本号: v4.0 抬的 (GUI 层从 Tkinter 换成 PySide6); v4.1 抬的
-        # (定点截图新增「查看已有截图」); v4.2 抬的 (新增「下载海报」);
-        # v4.3 抬的 (定点截图新增「删除时间点」与「逆时间点」);
-        # v4.4 抬的 (定点截图新增「清除截图」);
-        # v4.5 抬的 (2026-11-30: 定点截图新增「使用 GPU」+ 两条路都改成并行
-        # + 「下载海报」入口隐藏 + 「清除记录」「定点截图」右移 100px);
+        # (定帧截图新增「查看已有截图」); v4.2 抬的 (新增「下载海报」);
+        # v4.3 抬的 (定帧截图新增「删除时间点」与「逆时间点」);
+        # v4.4 抬的 (定帧截图新增「清除截图」);
+        # v4.5 抬的 (2026-11-30: 定帧截图新增「使用 GPU」+ 两条路都改成并行
+        # + 「下载海报」入口隐藏 + 「清除记录」「定帧截图」右移 100px);
         # v1.5.1 抬的 (2026-12-10: 迁移地址栏新增「拼接文件夹」勾选项 +
         # 移动时按子文件夹名重命名)。⚠️ 版本号按**用户指定**的字面值写
         # (比 v4.5 低) —— 别自作主张改成 v4.6。
@@ -4321,22 +4321,22 @@ class MainWindow(QMainWindow):
         row2.addWidget(self.sample_rate_edit)
         row2.addWidget(QLabel('kHz'))
 
-        # 「清除记录」与「定点截图」并排在行尾, 「定点截图」在**后**
+        # 「清除记录」与「定帧截图」并排在行尾, 「定帧截图」在**后**
         # (2026-11-03 用户要求挪的; 原先它在 kHz 标签右边)。
         row2.addStretch(1)
         self.clear_btn = QPushButton('清除记录')
         self.clear_btn.clicked.connect(self._clear_records)
         row2.addWidget(self.clear_btn)
-        self.snapshot_btn = QPushButton('定点截图')
+        self.snapshot_btn = QPushButton('定帧截图')
         self.snapshot_btn.clicked.connect(self._on_snapshot_btn_click)
         row2.addWidget(self.snapshot_btn)
-        # 「下载海报」在「定点截图」右边 (2026-11-04 用户要求)。
+        # 「下载海报」在「定帧截图」右边 (2026-11-04 用户要求)。
         # 它吃的是**一份文档**, 不是视频 → 不依赖扫描结果。
         self.poster_btn = QPushButton('下载海报')
         self.poster_btn.clicked.connect(self._on_poster_btn_click)
         self.poster_btn.hide()  # 用户要求隐藏该入口（代码暂留）
         row2.addWidget(self.poster_btn)
-        # 行尾留 **172px** (2026-11-30 用户要求: 「清除记录」与「定点截图」
+        # 行尾留 **172px** (2026-11-30 用户要求: 「清除记录」与「定帧截图」
         # 一起**往右移 100px** → 272 - 100 = 172)。
         #
         # 原本是 272px —— Tk 版硬编码的 padx=(0, 272) (产品文档 §6 #31,
@@ -4568,7 +4568,7 @@ class MainWindow(QMainWindow):
 
         扫描 / 浏览阶段一个目录都不许建 (产品文档 §6 #10)。
 
-        path: 弹窗里用户改过的地址 (定点截图弹窗有自己的输入框);
+        path: 弹窗里用户改过的地址 (定帧截图弹窗有自己的输入框);
         省略时用主窗口的默认值 snapshot_dest。
         """
         target = (self.snapshot_dest if path is None else path).strip()
@@ -4596,7 +4596,7 @@ class MainWindow(QMainWindow):
         """扫描按钮: 空闲时启动; 检测中 → **暂停**; 已暂停 → **继续**。
 
         (2026-11-04: 以前这里是「点即取消」, 现在改成暂停/继续 ——
-        跟定点截图、「下载海报」那两个按钮一个套路。)
+        跟定帧截图、「下载海报」那两个按钮一个套路。)
         """
         if self.scanning:
             if self._scan_paused:
@@ -4885,10 +4885,10 @@ class MainWindow(QMainWindow):
         self._selected_base = ''
         self.set_status('已清除记录', with_counts=True)
 
-    # ---- 定点截图 (弹窗本身是 Task 6) ----
+    # ---- 定帧截图 (弹窗本身是 Task 6) ----
 
     def _on_snapshot_btn_click(self) -> None:
-        """「定点截图」按钮。
+        """「定帧截图」按钮。
 
         弹窗是 Task 6 的活儿; 主窗口这一侧只管两件事: 扫描中拒绝, 以及
         没有扫描结果时拒绝 (文案逐字照搬产品文档 §4.3)。
@@ -4902,7 +4902,7 @@ class MainWindow(QMainWindow):
         self.open_snapshot_dialog()
 
     def open_snapshot_dialog(self) -> None:
-        """打开定点截图弹窗 (模态)。
+        """打开定帧截图弹窗 (模态)。
 
         截图目录**按需创建** —— 弹窗里点「开始截图」时才建, 而且**只**
         走 `ensure_snapshot_dir()` 这一个口子 (弹窗自己不 os.makedirs):
@@ -4917,7 +4917,7 @@ class MainWindow(QMainWindow):
     def _on_poster_btn_click(self) -> None:
         """「下载海报」按钮。
 
-        与「定点截图」不同: 它吃的是**一份文档**, 不是视频 → **不需要
+        与「定帧截图」不同: 它吃的是**一份文档**, 不是视频 → **不需要
         先扫描**。直接开弹窗。
         """
         self.open_poster_dialog()

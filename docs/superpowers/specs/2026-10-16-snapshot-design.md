@@ -1,4 +1,4 @@
-# 「定点截图」功能 — 产品 Spec
+# 「定帧截图」功能 — 产品 Spec
 
 **日期**: 2026-10-16
 **范围**: `video_checker.py` 单文件; 不改 `build.bat` / `video_checker.spec` (ffmpeg.exe 已随 FFmpeg-builds 一起打包到 `ffprobe/` 目录, build 0 增量)
@@ -8,7 +8,7 @@
 `视频码率检查器` 当前只能扫描视频并展示码率/采样率等元数据。用户希望基于**已经检测完的视频列表**, 在**指定的时间点**对**每个视频**抽帧, 直观看到视频画面 (用于: 确认内容、对比「不达标」视频是不是「金玉其外」等场景)。
 
 **核心需求**:
-1. 主窗口新增「定点截图」按钮 (位置: 「清除记录」按钮右侧)
+1. 主窗口新增「定帧截图」按钮 (位置: 「清除记录」按钮右侧)
 2. 点击弹出**输入对话框**: 时间点列表 (默认 2 个, 可增删) + 输出目录选择
 3. 用户「确认」后, 后台按 `视频 × 时间点` 顺序调 ffmpeg 抽帧
 4. 同时弹出**进度弹窗**: 行=视频, 列=时间点, 每个 cell 显示「加载中」/缩略图/失败标记
@@ -20,7 +20,7 @@
 ## 2. UX 流
 
 ```
-[主窗口] — 点击「定点截图」按钮
+[主窗口] — 点击「定帧截图」按钮
    │
    ▼
 [输入对话框]  (模态)
@@ -289,12 +289,12 @@ ttk.Button(std_frame, text="清除记录", command=self._clear_records).pack(
     side='right', padx=(0, 272)
 )
 # 新增:
-ttk.Button(std_frame, text="定点截图", command=self._on_snapshot_btn_click).pack(
+ttk.Button(std_frame, text="定帧截图", command=self._on_snapshot_btn_click).pack(
     side='right', padx=(0, 5)   # 紧贴「清除记录」左侧
 )
 ```
 
-注: 现有「清除记录」用 `padx=(0, 272)` 把按钮**向左推** 272 px, 与 Row 1「浏览」对齐。定点截图用 `padx=(0, 5)` 紧贴其左, 二者作为一个 button group 在行右端。
+注: 现有「清除记录」用 `padx=(0, 272)` 把按钮**向左推** 272 px, 与 Row 1「浏览」对齐。定帧截图用 `padx=(0, 5)` 紧贴其左, 二者作为一个 button group 在行右端。
 
 **`_on_snapshot_btn_click`**:
 ```python
@@ -438,7 +438,7 @@ def _on_snapshot_complete(self, done: int, total: int, cancelled: bool):
 - 严格取消不在范围
 
 ### 5.7 主窗口扫描中
-- 「定点截图」入口检查 `self.scanning` → messagebox 拒绝
+- 「定帧截图」入口检查 `self.scanning` → messagebox 拒绝
 
 ### 5.8 0 检测结果时点按钮
 - 入口检查 `self.video_results` → messagebox 拒绝
@@ -493,9 +493,9 @@ python docs/superpowers/specs/2026-10-14-virtual-scroll-assertions.py
 
 `python video_checker.py` 启动:
 
-1. **按钮位置**: 「清除记录」右侧 5px 是「定点截图」
-2. **空列表**: 0 检测结果时点「定点截图」→ messagebox「请先扫描视频」
-3. **扫描中**: 启动扫描后点「定点截图」→ messagebox「请等待扫描完成」
+1. **按钮位置**: 「清除记录」右侧 5px 是「定帧截图」
+2. **空列表**: 0 检测结果时点「定帧截图」→ messagebox「请先扫描视频」
+3. **扫描中**: 启动扫描后点「定帧截图」→ messagebox「请等待扫描完成」
 4. **输入对话框**:
    - 默认 2 个时间点 (10:00, 1:30:00)
    - 「+ 添加」→ 第 3 个时间点

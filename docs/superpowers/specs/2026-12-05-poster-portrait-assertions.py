@@ -11,7 +11,7 @@
    要「按比例装进框里」。
 3. **放大弹窗**: 人物海报放大看的是**原分辨率** (4K = 3840x2160),
    直接塞进 QLabel 会把弹窗撑到屏幕外 → 要缩到屏幕放得下。
-4. **定点截图的缩略图缓存**: 竖屏按宽度缩 → 每格多存 3 倍内存。
+4. **定帧截图的缩略图缓存**: 竖屏按宽度缩 → 每格多存 3 倍内存。
 
 跑法 (项目根目录):
     QT_QPA_PLATFORM=offscreen python3 docs/superpowers/specs/2026-12-05-poster-portrait-assertions.py
@@ -199,16 +199,16 @@ check('放大弹窗: 缩放后仍是 16:9',
       abs(_w / _h - 3840 / 2160) < 0.02, f'got={_w}x{_h}')
 _dlg2.close()
 
-# --- 定点截图的缩略图缓存 (缓存在 **delegate** 里) ---
+# --- 定帧截图的缩略图缓存 (缓存在 **delegate** 里) ---
 _delegate = video_qt.SnapshotDelegate()
 _ok = _delegate.set_thumbnail(0, 0, port_png)
 _pm2 = _delegate.thumbnail(0, 0)
-check('定点截图缓存: 竖屏缩略图装得进 320x180',
+check('定帧截图缓存: 竖屏缩略图装得进 320x180',
       _ok and _pm2 is not None and not _pm2.isNull()
       and _pm2.height() <= video_qt.SNAPSHOT_MEM_H
       and _pm2.width() <= video_qt.SNAPSHOT_MEM_W,
       f'got={None if _pm2 is None else (_pm2.width(), _pm2.height())}')
-check('定点截图缓存: 竖屏不会被按宽度缩成 320 宽',
+check('定帧截图缓存: 竖屏不会被按宽度缩成 320 宽',
       _pm2 is not None and _pm2.width() < video_qt.SNAPSHOT_MEM_W,
       f'got={None if _pm2 is None else (_pm2.width(), _pm2.height())}')
 

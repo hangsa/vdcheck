@@ -50,7 +50,7 @@ if not exist ffprobe\ffprobe.exe (
 )
 
 :: ---- 检查打包进去的 ffmpeg 有没有硬件解码 (2026-11-28) ----
-:: 定点截图的「使用 GPU 加速」靠 ffmpeg 的 -hwaccel 实现。d3d11va 在
+:: 定帧截图的「使用 GPU 加速」靠 ffmpeg 的 -hwaccel 实现。d3d11va 在
 :: FFmpeg 的 configure 里是 [autodetect] (默认开), 依赖只有 Windows SDK
 :: 的头文件 —— BtbN 用 mingw-w64 编译, 所以**正常情况下一定带**。
 :: 但这个 ffprobe/ 目录是**下载物**, 可能来自很久以前的构建 —— 所以这里

@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** 修掉定点截图弹窗的三处信息不可达/信息丢失缺陷，合并主表格三列低密度信息以释放横向空间，统一单位显示规则，增加常驻计数与截断文本悬停提示。
+**Goal:** 修掉定帧截图弹窗的三处信息不可达/信息丢失缺陷，合并主表格三列低密度信息以释放横向空间，统一单位显示规则，增加常驻计数与截断文本悬停提示。
 
 **Architecture:** 单文件 Tkinter 应用（`video_checker.py`）。所有改动分两类：**(a) 抽出模块级纯函数**（`format_title` / `truncate_text`）供主网格与截图弹窗共用，消除两处重复且行为不一致的标题逻辑；**(b) 就地修改**现有 widget 构建代码。虚拟滚动的几何逻辑全部由 `len(self.columns)` 驱动，列合并不需要改任何结构性代码。
 
@@ -217,7 +217,7 @@ def format_title(info: VideoInfo) -> str:
 def truncate_text(text: str, col_width: int, font: tkfont.Font) -> str:
     """按像素宽截断文本并加省略号。max_width = col_width - 10 (扣 padx + bd)。
 
-    提到模块级是因为主网格和定点截图弹窗都要用同一套截断规则。
+    提到模块级是因为主网格和定帧截图弹窗都要用同一套截断规则。
 
     快路径：按最宽字符估算宽度，若确定能装下就跳过 measure（绝大多数 cell 走这里）。
     慢路径：measure 验证 + 二分查找前缀长度。
@@ -270,7 +270,7 @@ git add video_checker.py docs/superpowers/specs/2026-10-23-ui-density-assertions
 git commit -F - <<'EOF'
 refactor(ui): 抽出 format_title / truncate_text 模块级纯函数
 
-主网格和定点截图弹窗要共用同一套标题/截断逻辑, 但现在:
+主网格和定帧截图弹窗要共用同一套标题/截断逻辑, 但现在:
 - 弹窗标题只写 info.title, 丢了 rel_path (子文件夹同名文件无法区分);
 - 主网格 _format_cell 的 title 分支在 rel_path 为绝对路径时 (跨盘符,
   os.path.relpath 抛 ValueError) 会输出 "D:\\videos\\a.mp4/a.mp4",
@@ -287,7 +287,7 @@ EOF
 
 ---
 
-### Task 2: 定点截图弹窗补横向滚动条
+### Task 2: 定帧截图弹窗补横向滚动条
 
 **Files:**
 - Modify: `video_checker.py:1275-1285`（`_build_table_initial`）
