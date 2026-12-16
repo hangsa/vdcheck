@@ -570,6 +570,11 @@ class SnapshotGridModel(QAbstractTableModel):
         self._tokens: list[str] = []
         self._cells: dict[tuple[int, int], CellState] = {}
         self._fm = QFontMetrics(ui_font())
+        # 标题列的像素宽度 —— **用户可以拖动调整** (2026-12-16 用户要求)。
+        # 宽度住在模型里 (不是视图里), 因为标题文字是**模型按这个宽度截断的**
+        # (delegate 又关了 Qt 的 elide → 不会再截一次) → 视图拖完必须把
+        # 新宽度推回来, 否则文字还停在旧宽度的截断处。
+        self._title_width = SNAPSHOT_TITLE_W
 
     # ---- Qt 必需接口 ----
 
@@ -722,9 +727,34 @@ class SnapshotGridModel(QAbstractTableModel):
         return QBrush(QColor(video_core.FG_PASS if info.is_passing
                              else video_core.FG_FAIL))
 
+    @property
+    def title_width(self) -> int:
+        """标题列的像素宽度 (用户拖出来的, 默认 `SNAPSHOT_TITLE_W`)。"""
+        return self._title_width
+
+    def set_title_width(self, width: int) -> None:
+        """标题列宽变了 → 按新宽度重新截断标题文字。
+
+        视图那边用户拖表头 (`sectionResized`) → 这里存下新宽度 → 重新
+        截断并发 `dataChanged` → 单元格文字与 tooltip 跟着更新。
+
+        ⚠️ 少了这一步, 拖宽标题列看到的还是 300px 处截断的旧文字 ——
+        delegate 把 `textElideMode` 设成了 `Qt.ElideNone` (不让 Qt 再截
+        一次), 所以截断**只有模型这一处**。
+        """
+        width = max(20, int(width))       # 最小 20px, 与表头一致
+        if width == self._title_width:
+            return                          # 没变 → 不发信号
+        self._title_width = width
+        top = self.index(0, 1)
+        bottom = self.index(max(0, self.rowCount() - 1), 1)
+        if top.isValid():
+            self.dataChanged.emit(top, bottom,
+                                  [Qt.DisplayRole, Qt.ToolTipRole])
+
     def _title(self, row: int) -> str:
         return truncate_text(format_title(self._files[row]),
-                             SNAPSHOT_TITLE_W, self._measure)
+                             self._title_width, self._measure)
 
     def _measure(self, text: str) -> int:
         return self._fm.horizontalAdvance(text)
@@ -2377,6 +2407,11 @@ class SnapshotDialog(QDialog):
         # _paint_pixmap 把 320x180 的缩略图等比缩到 53x30 显示 (1/6 大小)。
         # 网格的行 = 文件, 每行含序号/标题/各时间点格 → 行高对所有列生效。
         self.view.verticalHeader().setDefaultSectionSize(SNAPSHOT_ROW_H)
+        # 用户拖表头改标题列宽 → 模型跟着改 (2026-12-16)
+        # ⚠️ 只能接**一次** —— `_sync_columns()` 会被调用好几遍
+        # (构造 / 开始截图 / 查看已有截图), 接多次就重复触发。
+        self.view.horizontalHeader().sectionResized.connect(
+            self._on_section_resized)
         self.stack.addWidget(self.view)
         # 海报面板 (2026-12-02) —— 构造**不建目录**, 只记默认路径
         self._poster_panel = PosterPanel(
@@ -2400,16 +2435,36 @@ class SnapshotDialog(QDialog):
         self._poll_timer.timeout.connect(self._poll_queue)
 
     def _sync_columns(self) -> None:
-        """列宽: 序号 45 / 标题 300 / 每个时间点 328。"""
+        """列宽: 序号 45 / 标题 300(**可拖**) / 每个时间点 328。"""
         header = self.view.horizontalHeader()
         header.setMinimumSectionSize(20)
         header.setSectionResizeMode(0, QHeaderView.Fixed)
-        header.setSectionResizeMode(1, QHeaderView.Fixed)
+        # 标题列**可拖动调整** (2026-12-16 用户要求) —— 序号列 (45px) 与
+        # 时间点列 (328 = 320px 缩略图 + 8) 仍固定: 序号是行号, 拖它没
+        # 意义; 时间点列的宽度是**按缩略图尺寸算的**, 拖宽了图反而被缩
+        # 小、拖窄了图被切掉。
+        header.setSectionResizeMode(1, QHeaderView.Interactive)
         self.view.setColumnWidth(0, SNAPSHOT_IDX_W)
-        self.view.setColumnWidth(1, SNAPSHOT_TITLE_W)
+        # ⚠️ 宽度取**模型里的值** (默认 300), 不是常量 —— 重建列时
+        # (点「开始截图」/「查看已有截图」) 就**不会**把用户拖出来的
+        # 宽度冲回 300。
+        self.view.setColumnWidth(1, self.model.title_width)
         for c in range(len(self.model.time_tokens)):
             header.setSectionResizeMode(c + 2, QHeaderView.Fixed)
             self.view.setColumnWidth(c + 2, SNAPSHOT_CELL_W)
+
+    def _on_section_resized(self, section: int, old_size: int,
+                             new_size: int) -> None:
+        """view → model: 用户拖表头改了标题列宽 → 模型跟着改。
+
+        少了这条, 模型里的宽度就陈旧了, 标题文字还按旧宽度截断。
+
+        ⚠️ 只有**标题列** (section 1) 可拖 → 别的 section 直接忽略
+        (序号列/时间点列是 Fixed, 但 `setColumnWidth` 也会发信号)。
+        """
+        if section != 1:
+            return
+        self.model.set_title_width(new_size)
 
     # ---- 人物海报模式 (2026-12-02) ----
 
